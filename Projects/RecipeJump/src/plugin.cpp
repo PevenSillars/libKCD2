@@ -1,6 +1,6 @@
 // RecipeJump (GPL-3.0, built on libKCD2; parts follow its Autobrew sample).
-// Alchemy book contents page: Up/Down choose, Enter turns to it, F6 reopens.
-// The title shows the selected recipe.
+// Alchemy book contents page: Up/Down choose, Enter turns to it.
+// Hold G, or turn back from the first recipe, to flip back to it.
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -37,6 +37,19 @@ bool      g_showing   = false;    // contents page is drawn
 bool      g_replace   = true;     // show the contents instead of a recipe
 bool      g_listFresh = false;
 ULONGLONG g_lostAt    = 0;
+bool      g_flipping  = false;    // turning back to the contents
+bool      g_leaving   = false;    // turning from the contents to recipe one
+ULONGLONG g_turnAt    = 0;        // when that turn was sent
+ULONGLONG g_changedAt = 0;        // when the page id changed during it
+uint32_t  g_fakePage  = 0;        // id the turn started from
+uint32_t  g_lastPage  = 0;        // id on the previous tick
+
+struct PageData {                 // the game's own draw of the first recipe
+    bool valid = false;
+    std::string id, name, desc;
+    std::vector<const I_AlchemyRecipeStep*> steps;
+    float dyslexia = 1.0f;
+} g_first;
 uint32_t  g_shownOn   = 0;        // page the contents was drawn over
 ULONGLONG g_drawnAt   = 0;
 
@@ -181,12 +194,30 @@ void OnSetRecipe(void* self, const CryStringT<char>& id, const CryStringT<char>&
     const CryStringT<char>& desc, const std::vector<const I_AlchemyRecipeStep*>& steps,
     bool right, float dyslexia)
 {
-    const bool turning = ((GetAsyncKeyState('A') | GetAsyncKeyState('D')) & 0x8000) != 0;
-    if (g_alchemy && g_replace && !g_seeking && !turning
-        && std::strcmp(id.c_str(), "rj_contents") != 0) {
+    const bool mine = std::strcmp(id.c_str(), "rj_contents") == 0;
+    const bool back = (GetAsyncKeyState('A') & 0x8000) != 0;
+    const bool next = (GetAsyncKeyState('D') & 0x8000) != 0;
+    if (g_alchemy && !mine) {
         EnsureList();
-        if (!g_list.empty()) {
-            if (!g_showing)
+        if (!g_list.empty() && uint32_t(std::atoi(id.c_str())) == g_list.front().id) {
+            g_first.valid = true;
+            g_first.id = id.c_str();
+            g_first.name = name.c_str();
+            g_first.desc = desc.c_str();
+            g_first.steps = steps;
+            g_first.dyslexia = dyslexia;
+        }
+        // D on the contents: the game asks for recipe two, show recipe one.
+        if (g_first.valid && (g_leaving || (g_showing && next))) {
+            const CryStringT<char> myId(g_first.id.c_str());
+            const CryStringT<char> title(g_first.name.c_str());
+            const CryStringT<char> body(g_first.desc.c_str());
+            g_origSetRecipe(self, myId, title, body, g_first.steps, right, g_first.dyslexia);
+            return;
+        }
+        if (g_replace && !g_seeking && !g_list.empty()
+            && (g_flipping || g_showing || (!back && !next))) {
+            if (!g_showing && !g_flipping)
                 SetCursor(uint32_t(std::atoi(id.c_str())));
             std::string info, keys;
             Compose(info, keys);
@@ -208,6 +239,9 @@ void Open(C_DocumentItem* book)
         return;
     g_shownOn = book->m_currentNumericPageId;
     SetCursor(g_shownOn);
+    // The contents sits in front of recipe one, so D always leads there.
+    g_shownOn = g_list.front().id;
+    book->m_currentNumericPageId = g_shownOn;
     g_replace = g_showing = true;
     g_drawnAt = 0;
     g_redraws = 1;
@@ -282,14 +316,69 @@ void Seek(C_DocumentItem* book)
     TurnPage(forward);
 }
 
+// Turn back onto the first spread with the game's own animation.
+void FlipToContents(C_DocumentItem* book)
+{
+    EnsureList();
+    if (g_list.size() < 2) {
+        Open(book);
+        return;
+    }
+    SetCursor(book->m_currentNumericPageId);
+    g_fakePage = g_list[1].id;
+    book->m_currentNumericPageId = g_fakePage;
+    g_replace = g_flipping = true;
+    g_turnAt = GetTickCount64();
+    g_changedAt = 0;
+    TurnPage(false);
+}
+
+void LeaveContents()
+{
+    g_showing = g_replace = false;
+    g_leaving = true;
+    g_turnAt = GetTickCount64();
+    g_changedAt = 0;
+}
+
+// Returns true while a flip to or from the contents is still running.
+bool Flipping(C_DocumentItem* book, ULONGLONG now)
+{
+    if (!g_flipping && !g_leaving)
+        return false;
+    const uint32_t start = g_flipping ? g_fakePage : g_list.front().id;
+    if (!g_changedAt && book->m_currentNumericPageId != start)
+        g_changedAt = now;
+    if (g_changedAt && now - g_changedAt > 700) {
+        if (g_flipping) {
+            g_showing = true;
+            g_shownOn = book->m_currentNumericPageId;
+            g_drawnAt = 0;
+            g_redraws = 1;
+        } else {
+            book->m_currentNumericPageId = g_list.front().id;
+        }
+        g_flipping = g_leaving = false;
+    } else if (!g_changedAt && now - g_turnAt > 1500) {
+        Log("flip ignored: flipping, page", g_flipping, start);
+        const bool wasFlipping = g_flipping;
+        g_flipping = g_leaving = false;
+        if (wasFlipping)
+            Open(book);               // no animation, but still get there
+    }
+    return true;
+}
+
 void Update()
 {
-    static bool f6 = false, up = false, down = false, enter = false;
+    static bool g = false, up = false, down = false, enter = false;
     static bool keyA = false, keyD = false, keyQ = false;
     const bool prevPage = Pressed('A', keyA);
     const bool nextPage = Pressed('D', keyD);
     const bool herbs = Pressed('Q', keyQ);
-    const bool reopen = Pressed(VK_F6, f6);
+    static ULONGLONG gSince = 0;
+    static bool gUsed = false;
+    Pressed('G', g);
     const bool goUp = Pressed(VK_UP, up);
     const bool goDown = Pressed(VK_DOWN, down);
     const bool choose = Pressed(VK_RETURN, enter);
@@ -302,7 +391,8 @@ void Update()
             g_lostAt = now;
         else if (now - g_lostAt > 500) {   // book really closed
             g_replace = true;
-            g_showing = g_listFresh = false;
+            g_showing = g_listFresh = g_flipping = g_leaving = false;
+            g_first.valid = false;
         }
         return;
     }
@@ -312,12 +402,33 @@ void Update()
         Seek(book);
         return;
     }
-    if (!g_showing && (g_replace || reopen)) {
+    if (Flipping(book, now))
+        return;
+    const uint32_t lastPage = g_lastPage;
+    g_lastPage = book->m_currentNumericPageId;
+    if (!g_showing && g_replace) {
         Open(book);
         return;
     }
-    if (!g_showing)
+    if (!g_showing) {
+        if (!g)
+            gSince = 0, gUsed = false;
+        else if (!gSince)
+            gSince = now;
+        const bool held = gSince && !gUsed && now - gSince > 500;
+        // Previous on the first recipe leads back to the contents.
+        const bool before = prevPage && !g_list.empty() && lastPage == g_list.front().id
+            && book->m_currentNumericPageId == g_list.front().id;
+        if (held || before) {
+            gUsed = true;
+            FlipToContents(book);
+        }
         return;
+    }
+    if (nextPage && g_first.valid) {
+        LeaveContents();
+        return;
+    }
     if (prevPage || nextPage || herbs) {               // player moved on
         g_showing = g_replace = false;
         Log("glossary closed by page key, page", book->m_currentNumericPageId);
@@ -331,6 +442,11 @@ void Update()
     if (goUp || goDown) {
         g_cursor = (g_cursor + (goDown ? 1 : count - 1)) % count;
         g_drawnAt = 0;
+    }
+    if (choose && g_cursor == 0 && g_first.valid) {
+        LeaveContents();
+        TurnPage(true);
+        return;
     }
     if (choose) {
         g_showing = g_replace = false;
