@@ -28,6 +28,7 @@ ULONGLONG g_nextTurn  = 0;
 bool      g_waiting   = false;    // a turn was sent, page id not changed yet
 uint32_t  g_before    = 0;
 ULONGLONG g_sentAt    = 0;
+int       g_misses    = 0;        // turns in a row that changed nothing
 
 void Log(const char* text, uint32_t a = 0, uint32_t b = 0)
 {
@@ -90,6 +91,7 @@ void Update()
         g_seeking = g_rewinding = true;
         g_turns = 0;
         g_waiting = false;
+        g_misses = 0;
         g_nextTurn = 0;
         Log("jump: from, to", current, g_target);
     }
@@ -104,13 +106,20 @@ void Update()
     }
 
     // Don't trust the can-turn flags (both read false in game). Try a turn and
-    // watch the page id: no change after 2.5 s means this end of the book.
+    // watch the page id. The game sometimes ignores a turn, so only four
+    // misses in a row count as the end of the book.
     if (g_waiting) {
         if (current != g_before) {
             g_waiting = false;
-            g_nextTurn = now + 600;       // let the animation finish
-        } else if (now - g_sentAt > 2500) {
+            g_misses = 0;
+            g_nextTurn = now + 900;       // let the animation finish
+        } else if (now - g_sentAt > 1500) {
             g_waiting = false;
+            if (++g_misses < 4) {
+                Log("turn ignored, retrying: id, misses", current, uint32_t(g_misses));
+                return;
+            }
+            g_misses = 0;
             if (g_rewinding) {
                 g_rewinding = false;      // at the start: now go forward
                 Log("no change going back: id, flags", current,
