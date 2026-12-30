@@ -40,7 +40,7 @@ jobs:
           -DCMAKE_TOOLCHAIN_FILE=${{ runner.temp }}/vcpkg/scripts/buildsystems/vcpkg.cmake
 
       - name: Build
-        run: cmake --build ${{ env.BUILD_DIR }}
+        run: cmake --build ${{ env.BUILD_DIR }} --target RecipeJump
 
       - name: Collect + layout
         id: collect
