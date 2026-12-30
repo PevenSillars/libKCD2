@@ -1,6 +1,7 @@
 // RecipeJump (GPL-3.0, built on libKCD2; parts follow its Autobrew sample).
 // Alchemy book contents page: Up/Down choose, Enter turns to it, F6 reopens.
 // The title shows the selected recipe.
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -33,9 +34,10 @@ struct Entry { uint32_t id; std::string name; };
 std::vector<Entry> g_list;        // learned recipes, in page (id) order
 int       g_cursor    = 0;
 bool      g_showing   = false;    // contents page is drawn
-bool      g_autoShown = false;
+bool      g_replace   = true;     // show the contents instead of a recipe
+bool      g_listFresh = false;
+ULONGLONG g_lostAt    = 0;
 uint32_t  g_shownOn   = 0;        // page the contents was drawn over
-ULONGLONG g_openedAt  = 0;
 ULONGLONG g_drawnAt   = 0;
 
 uint32_t  g_target    = 0;
@@ -120,25 +122,33 @@ void BuildList()
     Log("learned recipes", uint32_t(g_list.size()));
 }
 
-void Draw(C_DocumentItem* book)
+using SetRecipeFn = void (*)(void*, const CryStringT<char>&, const CryStringT<char>&,
+    const CryStringT<char>&, const std::vector<const I_AlchemyRecipeStep*>&, bool, float);
+SetRecipeFn g_origSetRecipe = nullptr;
+
+// The patched AlchemyBook.gfx reads this: keys split by ';', and in the title
+// slot "row of the cursor,recipe id for the picture".
+void Compose(std::string& info, std::string& keys)
 {
-    if (!book->m_uiBook || g_list.empty())
-        return;
     const int count = int(g_list.size());
     int first = g_cursor - kRows / 2;
     if (first > count - kRows) first = count - kRows;
     if (first < 0) first = 0;
-
-    // The patched AlchemyBook.gfx reads this: keys split by ';', and in the
-    // title slot "row of the cursor,recipe id for the picture".
-    std::string keys;
+    keys.clear();
     for (int i = first; i < count && i < first + kRows; ++i) {
         if (!keys.empty()) keys += ";";
         const std::string& key = g_list[i].name;
         keys += (!key.empty() && key[0] == '@') ? key.substr(1) : key;
     }
-    const std::string info = std::to_string(g_cursor - first) + ","
-                           + std::to_string(g_list[g_cursor].id);
+    info = std::to_string(g_cursor - first) + "," + std::to_string(g_list[g_cursor].id);
+}
+
+void Draw(C_DocumentItem* book)
+{
+    if (!book->m_uiBook || g_list.empty())
+        return;
+    std::string info, keys;
+    Compose(info, keys);
     const CryStringT<char> id("rj_contents");
     const CryStringT<char> title(info.c_str());
     const CryStringT<char> body(keys.c_str());
@@ -148,19 +158,59 @@ void Draw(C_DocumentItem* book)
     book->m_uiBook->SetRecipe(id, title, body, noSteps, true, 1.0f);
 }
 
+void EnsureList()
+{
+    if (g_listFresh || !g_alchemy || !g_alchemy->m_pPlayerActor)
+        return;
+    BuildList();
+    g_listFresh = !g_list.empty();
+    if (g_cursor >= int(g_list.size()))
+        g_cursor = 0;
+}
+
+void SetCursor(uint32_t recipeId)
+{
+    g_cursor = 0;
+    for (int i = 0; i < int(g_list.size()); ++i)
+        if (g_list[i].id == recipeId)
+            g_cursor = i;
+}
+
+// The game draws the first recipe as the book opens: swap in the contents.
+void OnSetRecipe(void* self, const CryStringT<char>& id, const CryStringT<char>& name,
+    const CryStringT<char>& desc, const std::vector<const I_AlchemyRecipeStep*>& steps,
+    bool right, float dyslexia)
+{
+    const bool turning = ((GetAsyncKeyState('A') | GetAsyncKeyState('D')) & 0x8000) != 0;
+    if (g_alchemy && g_replace && !g_seeking && !turning
+        && std::strcmp(id.c_str(), "rj_contents") != 0) {
+        EnsureList();
+        if (!g_list.empty()) {
+            if (!g_showing)
+                SetCursor(uint32_t(std::atoi(id.c_str())));
+            std::string info, keys;
+            Compose(info, keys);
+            const CryStringT<char> myId("rj_contents");
+            const CryStringT<char> title(info.c_str());
+            const CryStringT<char> body(keys.c_str());
+            const std::vector<const I_AlchemyRecipeStep*> noSteps;
+            g_origSetRecipe(self, myId, title, body, noSteps, right, 1.0f);
+            return;
+        }
+    }
+    g_origSetRecipe(self, id, name, desc, steps, right, dyslexia);
+}
+
 void Open(C_DocumentItem* book)
 {
-    BuildList();
+    EnsureList();
     if (g_list.empty())
         return;
     g_shownOn = book->m_currentNumericPageId;
-    g_cursor = 0;
-    for (int i = 0; i < int(g_list.size()); ++i)
-        if (g_list[i].id == g_shownOn)
-            g_cursor = i;
-    g_showing = true;
+    SetCursor(g_shownOn);
+    g_replace = g_showing = true;
     g_drawnAt = 0;
-    g_redraws = 3;
+    g_redraws = 1;
     Log("glossary opened over page", g_shownOn);
 }
 
@@ -245,28 +295,31 @@ void Update()
     const bool choose = Pressed(VK_RETURN, enter);
 
     C_DocumentItem* book = OpenBook();
+    const ULONGLONG now = GetTickCount64();
     if (!book) {
-        g_seeking = g_showing = g_autoShown = false;
-        g_openedAt = 0;
+        g_seeking = false;
+        if (!g_lostAt)
+            g_lostAt = now;
+        else if (now - g_lostAt > 500) {   // book really closed
+            g_replace = true;
+            g_showing = g_listFresh = false;
+        }
         return;
     }
-    const ULONGLONG now = GetTickCount64();
-    if (!g_openedAt)
-        g_openedAt = now;
+    g_lostAt = 0;
 
     if (g_seeking) {
         Seek(book);
         return;
     }
-    if ((!g_autoShown && now - g_openedAt > 800) || (reopen && !g_showing)) {
-        g_autoShown = true;
+    if (!g_showing && (g_replace || reopen)) {
         Open(book);
         return;
     }
     if (!g_showing)
         return;
     if (prevPage || nextPage || herbs) {               // player moved on
-        g_showing = false;
+        g_showing = g_replace = false;
         Log("glossary closed by page key, page", book->m_currentNumericPageId);
         return;
     }
@@ -280,7 +333,7 @@ void Update()
         g_drawnAt = 0;
     }
     if (choose) {
-        g_showing = false;
+        g_showing = g_replace = false;
         g_target = g_list[g_cursor].id;
         g_shortcut = g_list.size() > 1;
         g_waiting = false;
@@ -311,6 +364,8 @@ uint64_t (*g_origEnd)(C_Alchemy*) = nullptr;
 
 char OnStart(C_Alchemy* self, uint32_t table)
 {
+    g_replace = true;
+    g_listFresh = g_showing = false;
     const char ok = g_origStart(self, table);
     if (ok)
         g_alchemy = self;
@@ -330,6 +385,23 @@ bool Hook(uint64_t relId, void* detour, void** original)
     return MH_CreateHook(target, detour, original) == MH_OK && MH_EnableHook(target) == MH_OK;
 }
 
+// C_UIBook's I_UIBook table (game 1.5.6). Returns SetRecipe, or null if the
+// name stored beside the table is not C_UIBook (a different game version).
+void* FindSetRecipe()
+{
+    const auto base = reinterpret_cast<uintptr_t>(GetModuleHandleA("WHGame.dll"));
+    if (!base)
+        return nullptr;
+    __try {
+        void** table = reinterpret_cast<void**>(base + 0x3D2BE08);
+        const auto* locator = reinterpret_cast<const uint32_t*>(table[-1]);
+        const char* name = reinterpret_cast<const char*>(base + locator[3] + 16);
+        return std::strstr(name, "C_UIBook") ? table[6] : nullptr;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return nullptr;
+    }
+}
+
 }  // namespace
 
 KCSE_PLUGIN_INFO("RecipeJump", "RecipeJump", 1);
@@ -340,6 +412,11 @@ KCSE_PLUGIN_LOAD(kcse)
     if (!Hook(47131, reinterpret_cast<void*>(&OnStart), reinterpret_cast<void**>(&g_origStart))
         || !Hook(54603, reinterpret_cast<void*>(&OnEnd), reinterpret_cast<void**>(&g_origEnd)))
         return false;
+    void* draw = FindSetRecipe();
+    if (draw && MH_CreateHook(draw, reinterpret_cast<void*>(&OnSetRecipe),
+                              reinterpret_cast<void**>(&g_origSetRecipe)) == MH_OK)
+        MH_EnableHook(draw);
+    Log("book drawing hooked", draw != nullptr);
     KCSE::GetTaskInterface()->AddTask(&Tick);
     return true;
 }
