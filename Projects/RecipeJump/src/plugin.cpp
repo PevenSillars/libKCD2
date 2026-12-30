@@ -1,6 +1,8 @@
-// RecipeJump test plugin (GPL-3.0, built on libKCD2; parts follow its Autobrew sample).
-// In the alchemy book: F7 remembers the open recipe, F8 flips back to it.
+// RecipeJump (GPL-3.0, built on libKCD2; parts follow its Autobrew sample).
+// Alchemy book contents page: Up/Down choose, Enter turns to it, F6 reopens.
 #include <cstring>
+#include <string>
+#include <vector>
 #include <MinHook.h>
 
 #include "KCSE/KCSEAPI.h"
@@ -12,6 +14,11 @@
 #include "playermodule/C_PlayerModule.h"
 #include "playermodule/C_ActionSets.h"
 #include "playermodule/C_Alchemy.h"
+#include "playermodule/C_AlchemyRecipeDatabase.h"
+#include "entitymodule/C_Actor.h"
+#include "rpgmodule/C_RPGModule.h"
+#include "rpgmodule/I_RPGMinigames.h"
+#include "rpgmodule/C_RPGMinigames.h"
 
 using namespace wh::playermodule;
 using wh::entitymodule::C_DocumentItem;
@@ -20,15 +27,28 @@ namespace {
 
 C_Alchemy* g_alchemy = nullptr;   // set only while Henry is at a bench
 
-uint32_t  g_target    = 0;        // recipe remembered with F7
+struct Entry { uint32_t id; std::string name; };
+
+std::vector<Entry> g_list;        // learned recipes, in page (id) order
+int       g_cursor    = 0;
+bool      g_showing   = false;    // contents page is drawn
+bool      g_autoShown = false;
+uint32_t  g_shownOn   = 0;        // page the contents was drawn over
+ULONGLONG g_openedAt  = 0;
+
+uint32_t  g_target    = 0;
 bool      g_seeking   = false;
-bool      g_rewinding = false;    // first back to the start, then forward
-int       g_turns     = 0;
-ULONGLONG g_nextTurn  = 0;
-bool      g_waiting   = false;    // a turn was sent, page id not changed yet
+bool      g_bounce    = false;    // chosen page is underneath: turn away first
+bool      g_waiting   = false;
 uint32_t  g_before    = 0;
 ULONGLONG g_sentAt    = 0;
-int       g_misses    = 0;        // turns in a row that changed nothing
+ULONGLONG g_nextTurn  = 0;
+int       g_misses    = 0;
+int       g_turns     = 0;
+float     g_oldSpeed  = 1.0f;
+
+constexpr float kSpeed = 4.0f;    // page turn speed while jumping
+constexpr int   kRows  = 9;       // recipes listed at once
 
 void Log(const char* text, uint32_t a = 0, uint32_t b = 0)
 {
@@ -70,79 +90,159 @@ bool Pressed(int key, bool& wasDown)
     return pressed;
 }
 
-void Update()
+void BuildList()
 {
-    static bool f7 = false, f8 = false;
-    const bool remember = Pressed(VK_F7, f7);
-    const bool jump = Pressed(VK_F8, f8);
-
-    C_DocumentItem* book = OpenBook();
-    if (!book) {
-        g_seeking = false;
+    g_list.clear();
+    auto* ctx = wh::game::S_GameContext::GetInstance();
+    wh::rpgmodule::I_RPGMinigames* rpg =
+        ctx && ctx->m_pRPGModule ? ctx->m_pRPGModule->m_pMinigames : nullptr;
+    auto* actor = g_alchemy->m_pPlayerActor;
+    auto* soul = actor ? actor->m_pSoul : nullptr;
+    if (!rpg || !soul)
         return;
+    for (uint32_t id = 1; id < 20000; ++id) {
+        auto* recipe = C_AlchemyRecipeDatabase::GetRecipeById(id);
+        if (!recipe || !rpg->IsRecipeLearned(soul, id))
+            continue;
+        g_list.push_back({ id, recipe->m_uiName.c_str() });
+        Log(recipe->m_uiName.c_str(), id);
     }
+    Log("learned recipes", uint32_t(g_list.size()));
+}
+
+void Draw(C_DocumentItem* book)
+{
+    if (!book->m_uiBook || g_list.empty())
+        return;
+    const int count = int(g_list.size());
+    int first = g_cursor - kRows / 2;
+    if (first > count - kRows) first = count - kRows;
+    if (first < 0) first = 0;
+
+    std::string text;
+    for (int i = first; i < count && i < first + kRows; ++i) {
+        const std::string& key = g_list[i].name;
+        text += (i == g_cursor) ? "> " : "   ";
+        text += (!key.empty() && key[0] != '@') ? "@" + key : key;
+        text += "<br/>";
+    }
+    text += "<br/>Up / Down, then Enter. F6 reopens.";
+
+    const std::vector<const I_AlchemyRecipeStep*> noSteps;
+    book->m_uiBook->SetRecipe(CryStringT<char>(""), CryStringT<char>("Contents"),
+                              CryStringT<char>(text.c_str()), noSteps, false, 1.0f);
+    book->m_uiBook->SetEmptyRecipe(true);
+}
+
+void Open(C_DocumentItem* book)
+{
+    BuildList();
+    if (g_list.empty())
+        return;
+    g_shownOn = book->m_currentNumericPageId;
+    g_cursor = 0;
+    for (int i = 0; i < int(g_list.size()); ++i)
+        if (g_list[i].id == g_shownOn)
+            g_cursor = i;
+    g_showing = true;
+    Draw(book);
+}
+
+void StopSeek(C_DocumentItem* book, const char* why)
+{
+    g_seeking = false;
+    if (book)
+        book->m_pageTurnSpeedMultiplier = g_oldSpeed;
+    Log(why, book ? book->m_currentNumericPageId : 0, uint32_t(g_turns));
+}
+
+void Seek(C_DocumentItem* book)
+{
     const uint32_t current = book->m_currentNumericPageId;
-
-    if (remember && !g_seeking) {
-        g_target = current;
-        Log("remembered page id", current);
-    }
-    if (jump && g_target && !g_seeking) {
-        g_seeking = g_rewinding = true;
-        g_turns = 0;
-        g_waiting = false;
-        g_misses = 0;
-        g_nextTurn = 0;
-        Log("jump: from, to", current, g_target);
-    }
-    if (!g_seeking)
-        return;
-
     const ULONGLONG now = GetTickCount64();
-    if (current == g_target) {
-        g_seeking = false;
-        Log("arrived: id, turns", current, uint32_t(g_turns));
-        return;
-    }
+    book->m_pageTurnSpeedMultiplier = kSpeed;
 
-    // Don't trust the can-turn flags (both read false in game). Try a turn and
-    // watch the page id. The game sometimes ignores a turn, so only four
-    // misses in a row count as the end of the book.
+    // The game sometimes ignores a turn, so wait to see the id change.
     if (g_waiting) {
         if (current != g_before) {
             g_waiting = false;
+            g_bounce = false;
             g_misses = 0;
-            g_nextTurn = now + 900;       // let the animation finish
-        } else if (now - g_sentAt > 1500) {
+            g_nextTurn = now + 350;
+        } else if (now - g_sentAt > 900) {
             g_waiting = false;
-            if (++g_misses < 4) {
-                Log("turn ignored, retrying: id, misses", current, uint32_t(g_misses));
-                return;
-            }
-            g_misses = 0;
-            if (g_rewinding) {
-                g_rewinding = false;      // at the start: now go forward
-                Log("no change going back: id, flags", current,
-                    uint32_t(book->m_canTurnPreviousPage) * 10 + uint32_t(book->m_canTurnNextPage));
-            } else {
-                g_seeking = false;
-                Log("gave up, no change going forward: id, turns", current, uint32_t(g_turns));
-            }
+            if (++g_misses >= 6)
+                StopSeek(book, "gave up: id, turns");
         }
         return;
     }
     if (now < g_nextTurn)
         return;
-    if (++g_turns > 150) {
-        g_seeking = false;
-        Log("gave up, too many turns: id, turns", current, uint32_t(g_turns));
+    if (current == g_target && !g_bounce) {
+        StopSeek(book, "arrived: id, turns");
         return;
     }
-    Log(g_rewinding ? "turn back: id, turns" : "turn forward: id, turns", current, uint32_t(g_turns));
+    if (++g_turns > 150) {
+        StopSeek(book, "gave up: id, turns");
+        return;
+    }
+    // Pages are in id order, so head straight for the target.
+    const bool forward = g_bounce ? g_target == g_list.front().id : g_target > current;
     g_before = current;
     g_sentAt = now;
     g_waiting = true;
-    TurnPage(!g_rewinding);
+    TurnPage(forward);
+}
+
+void Update()
+{
+    static bool f6 = false, up = false, down = false, enter = false;
+    const bool reopen = Pressed(VK_F6, f6);
+    const bool goUp = Pressed(VK_UP, up);
+    const bool goDown = Pressed(VK_DOWN, down);
+    const bool choose = Pressed(VK_RETURN, enter);
+
+    C_DocumentItem* book = OpenBook();
+    if (!book) {
+        g_seeking = g_showing = g_autoShown = false;
+        g_openedAt = 0;
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (!g_openedAt)
+        g_openedAt = now;
+
+    if (g_seeking) {
+        Seek(book);
+        return;
+    }
+    if ((!g_autoShown && now - g_openedAt > 800) || (reopen && !g_showing)) {
+        g_autoShown = true;
+        Open(book);
+        return;
+    }
+    if (!g_showing)
+        return;
+    if (book->m_currentNumericPageId != g_shownOn) {   // player turned the page
+        g_showing = false;
+        return;
+    }
+    const int count = int(g_list.size());
+    if (goUp || goDown) {
+        g_cursor = (g_cursor + (goDown ? 1 : count - 1)) % count;
+        Draw(book);
+    }
+    if (choose) {
+        g_showing = false;
+        g_target = g_list[g_cursor].id;
+        g_bounce = g_target == book->m_currentNumericPageId;
+        g_waiting = false;
+        g_misses = g_turns = 0;
+        g_nextTurn = 0;
+        g_oldSpeed = book->m_pageTurnSpeedMultiplier;
+        g_seeking = true;
+        Log("jump: from, to", book->m_currentNumericPageId, g_target);
+    }
 }
 
 void Tick()
