@@ -1,5 +1,6 @@
 // RecipeJump (GPL-3.0, built on libKCD2; parts follow its Autobrew sample).
 // Alchemy book contents page: Up/Down choose, Enter turns to it, F6 reopens.
+// The title shows the selected recipe.
 #include <cstring>
 #include <string>
 #include <vector>
@@ -36,8 +37,6 @@ bool      g_autoShown = false;
 uint32_t  g_shownOn   = 0;        // page the contents was drawn over
 ULONGLONG g_openedAt  = 0;
 ULONGLONG g_drawnAt   = 0;
-bool      g_right     = false;    // which page the glossary goes on (F6 swaps)
-bool      g_ourDraw   = false;    // true while the plugin is drawing
 
 uint32_t  g_target    = 0;
 bool      g_seeking   = false;
@@ -93,57 +92,6 @@ bool Pressed(int key, bool& wasDown)
     return pressed;
 }
 
-// Diagnostic: log what the game sends to the book (vtable slots 6 and 7).
-using SetRecipeFn = void (*)(void*, const CryStringT<char>&, const CryStringT<char>&,
-    const CryStringT<char>&, const std::vector<const I_AlchemyRecipeStep*>&, bool, float);
-using SetEmptyFn = void (*)(void*, bool);
-SetRecipeFn g_origSetRecipe = nullptr;
-SetEmptyFn  g_origSetEmpty = nullptr;
-
-void LogText(const char* label, const char* text)
-{
-    auto* env = SSystemGlobalEnvironment::GetInstance();
-    if (env && env->pLog)
-        env->pLog->LogAlways("[RecipeJump] %s: %.300s", label, text);
-}
-
-void OnSetRecipe(void* self, const CryStringT<char>& id, const CryStringT<char>& name,
-    const CryStringT<char>& desc, const std::vector<const I_AlchemyRecipeStep*>& steps,
-    bool right, float dyslexia)
-{
-    if (!g_ourDraw) {
-        Log("GAME SetRecipe: right, steps", right, uint32_t(steps.size()));
-        LogText("  id", id.c_str());
-        LogText("  name", name.c_str());
-        LogText("  desc", desc.c_str());
-        Log("  dyslexia x100", uint32_t(dyslexia * 100));
-    }
-    g_origSetRecipe(self, id, name, desc, steps, right, dyslexia);
-}
-
-void OnSetEmpty(void* self, bool right)
-{
-    if (!g_ourDraw)
-        Log("GAME SetEmptyRecipe: right", right);
-    g_origSetEmpty(self, right);
-}
-
-void HookBook(C_DocumentItem* book)
-{
-    static bool done = false;
-    if (done || !book->m_uiBook)
-        return;
-    done = true;
-    void** table = *reinterpret_cast<void***>(book->m_uiBook);
-    if (MH_CreateHook(table[6], reinterpret_cast<void*>(&OnSetRecipe),
-                      reinterpret_cast<void**>(&g_origSetRecipe)) == MH_OK)
-        MH_EnableHook(table[6]);
-    if (MH_CreateHook(table[7], reinterpret_cast<void*>(&OnSetEmpty),
-                      reinterpret_cast<void**>(&g_origSetEmpty)) == MH_OK)
-        MH_EnableHook(table[7]);
-    Log("book drawing calls hooked");
-}
-
 void BuildList()
 {
     g_list.clear();
@@ -179,20 +127,26 @@ void Draw(C_DocumentItem* book)
     if (first > count - kRows) first = count - kRows;
     if (first < 0) first = 0;
 
+    // The movie splits the text on '|' and translates each part containing '@'.
+    // Plain words would be shown with a stray '@', so send only keys and tags.
     std::string text;
     for (int i = first; i < count && i < first + kRows; ++i) {
         const std::string& key = g_list[i].name;
-        text += (i == g_cursor) ? "> " : "   ";
-        text += key;
+        if (i == g_cursor) text += "<font color='#a00000'>";
+        text += "|" + ((!key.empty() && key[0] == '@') ? key : "@" + key) + "|";
+        if (i == g_cursor) text += "</font>";
         text += "<br/>";
     }
-    text += "<br/>Up / Down, then Enter. F6 swaps page.";
 
+    // The title is translated too: show the selected recipe there.
+    const CryStringT<char> none("");
+    const CryStringT<char> title(g_list[g_cursor].name.c_str());
+    const CryStringT<char> body(text.c_str());
     const std::vector<const I_AlchemyRecipeStep*> noSteps;
-    g_ourDraw = true;
-    book->m_uiBook->SetRecipe(CryStringT<char>(""), CryStringT<char>("Contents"),
-                              CryStringT<char>(text.c_str()), noSteps, g_right, 1.0f);
-    g_ourDraw = false;
+    // The flag picks one of two page buffers, not a side of the spread. Which one
+    // is visible varies, so draw into both.
+    book->m_uiBook->SetRecipe(none, title, body, noSteps, false, 1.0f);
+    book->m_uiBook->SetRecipe(none, title, body, noSteps, true, 1.0f);
 }
 
 void Open(C_DocumentItem* book)
@@ -274,7 +228,6 @@ void Update()
         g_openedAt = 0;
         return;
     }
-    HookBook(book);
     const ULONGLONG now = GetTickCount64();
     if (!g_openedAt)
         g_openedAt = now;
@@ -290,11 +243,6 @@ void Update()
     }
     if (!g_showing)
         return;
-    if (reopen) {
-        g_right = !g_right;
-        g_drawnAt = 0;
-        Log("glossary moved: right", g_right);
-    }
     if (prevPage || nextPage || herbs) {               // player moved on
         g_showing = false;
         Log("glossary closed by page key, page", book->m_currentNumericPageId);
