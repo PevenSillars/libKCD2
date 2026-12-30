@@ -35,6 +35,7 @@ bool      g_showing   = false;    // contents page is drawn
 bool      g_autoShown = false;
 uint32_t  g_shownOn   = 0;        // page the contents was drawn over
 ULONGLONG g_openedAt  = 0;
+ULONGLONG g_drawnAt   = 0;
 
 uint32_t  g_target    = 0;
 bool      g_seeking   = false;
@@ -104,7 +105,13 @@ void BuildList()
         auto* recipe = C_AlchemyRecipeDatabase::GetRecipeById(id);
         if (!recipe || !rpg->IsRecipeLearned(soul, id))
             continue;
-        g_list.push_back({ id, recipe->m_uiName.c_str() });
+        const std::string name = recipe->m_uiName.c_str();
+        for (size_t i = 0; i < g_list.size(); ++i)
+            if (g_list[i].name == name) {
+                g_list.erase(g_list.begin() + i);
+                break;
+            }
+        g_list.push_back({ id, name });
         Log(recipe->m_uiName.c_str(), id);
     }
     Log("learned recipes", uint32_t(g_list.size()));
@@ -145,7 +152,8 @@ void Open(C_DocumentItem* book)
         if (g_list[i].id == g_shownOn)
             g_cursor = i;
     g_showing = true;
-    Draw(book);
+    g_drawnAt = 0;
+    Log("glossary opened over page", g_shownOn);
 }
 
 void StopSeek(C_DocumentItem* book, const char* why)
@@ -197,6 +205,10 @@ void Seek(C_DocumentItem* book)
 void Update()
 {
     static bool f6 = false, up = false, down = false, enter = false;
+    static bool keyA = false, keyD = false, keyQ = false;
+    const bool prevPage = Pressed('A', keyA);
+    const bool nextPage = Pressed('D', keyD);
+    const bool herbs = Pressed('Q', keyQ);
     const bool reopen = Pressed(VK_F6, f6);
     const bool goUp = Pressed(VK_UP, up);
     const bool goDown = Pressed(VK_DOWN, down);
@@ -223,14 +235,19 @@ void Update()
     }
     if (!g_showing)
         return;
-    if (book->m_currentNumericPageId != g_shownOn) {   // player turned the page
+    if (prevPage || nextPage || herbs) {               // player moved on
         g_showing = false;
+        Log("glossary closed by page key, page", book->m_currentNumericPageId);
         return;
+    }
+    if (book->m_currentNumericPageId != g_shownOn) {
+        g_shownOn = book->m_currentNumericPageId;
+        Log("page id changed under glossary", g_shownOn);
     }
     const int count = int(g_list.size());
     if (goUp || goDown) {
         g_cursor = (g_cursor + (goDown ? 1 : count - 1)) % count;
-        Draw(book);
+        g_drawnAt = 0;
     }
     if (choose) {
         g_showing = false;
@@ -242,6 +259,12 @@ void Update()
         g_oldSpeed = book->m_pageTurnSpeedMultiplier;
         g_seeking = true;
         Log("jump: from, to", book->m_currentNumericPageId, g_target);
+        return;
+    }
+    // The game redraws the page after opening, so keep putting ours back.
+    if (now - g_drawnAt > 150) {
+        g_drawnAt = now;
+        Draw(book);
     }
 }
 
