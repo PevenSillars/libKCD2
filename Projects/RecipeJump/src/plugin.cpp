@@ -25,6 +25,9 @@ bool      g_seeking   = false;
 bool      g_rewinding = false;    // first back to the start, then forward
 int       g_turns     = 0;
 ULONGLONG g_nextTurn  = 0;
+bool      g_waiting   = false;    // a turn was sent, page id not changed yet
+uint32_t  g_before    = 0;
+ULONGLONG g_sentAt    = 0;
 
 void Log(const char* text, uint32_t a = 0, uint32_t b = 0)
 {
@@ -86,31 +89,51 @@ void Update()
     if (jump && g_target && !g_seeking) {
         g_seeking = g_rewinding = true;
         g_turns = 0;
+        g_waiting = false;
+        g_nextTurn = 0;
         Log("jump: from, to", current, g_target);
     }
     if (!g_seeking)
         return;
 
-    const bool busy = book->m_nextPageAnimationActive || book->m_previousPageAnimationActive
-        || book->m_pendingNextPageTurn || book->m_pendingPreviousPageTurn;
-    if (busy || GetTickCount64() < g_nextTurn)
-        return;
-
+    const ULONGLONG now = GetTickCount64();
     if (current == g_target) {
         g_seeking = false;
         Log("arrived: id, turns", current, uint32_t(g_turns));
         return;
     }
-    if (g_rewinding && !book->m_canTurnPreviousPage)
-        g_rewinding = false;
-    if ((!g_rewinding && !book->m_canTurnNextPage) || ++g_turns > 150) {
+
+    // Don't trust the can-turn flags (both read false in game). Try a turn and
+    // watch the page id: no change after 2.5 s means this end of the book.
+    if (g_waiting) {
+        if (current != g_before) {
+            g_waiting = false;
+            g_nextTurn = now + 600;       // let the animation finish
+        } else if (now - g_sentAt > 2500) {
+            g_waiting = false;
+            if (g_rewinding) {
+                g_rewinding = false;      // at the start: now go forward
+                Log("no change going back: id, flags", current,
+                    uint32_t(book->m_canTurnPreviousPage) * 10 + uint32_t(book->m_canTurnNextPage));
+            } else {
+                g_seeking = false;
+                Log("gave up, no change going forward: id, turns", current, uint32_t(g_turns));
+            }
+        }
+        return;
+    }
+    if (now < g_nextTurn)
+        return;
+    if (++g_turns > 150) {
         g_seeking = false;
-        Log("gave up: id, turns", current, uint32_t(g_turns));
+        Log("gave up, too many turns: id, turns", current, uint32_t(g_turns));
         return;
     }
     Log(g_rewinding ? "turn back: id, turns" : "turn forward: id, turns", current, uint32_t(g_turns));
+    g_before = current;
+    g_sentAt = now;
+    g_waiting = true;
     TurnPage(!g_rewinding);
-    g_nextTurn = GetTickCount64() + 150;
 }
 
 void Tick()
