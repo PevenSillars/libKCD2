@@ -40,7 +40,9 @@ ULONGLONG g_drawnAt   = 0;
 
 uint32_t  g_target    = 0;
 bool      g_seeking   = false;
-bool      g_bounce    = false;    // chosen page is underneath: turn away first
+bool      g_shortcut  = false;    // try to reach the target in one turn
+uint32_t  g_realPage  = 0;        // id to restore if that turn is ignored
+int       g_redraws   = 0;        // extra draws left after opening
 bool      g_waiting   = false;
 uint32_t  g_before    = 0;
 ULONGLONG g_sentAt    = 0;
@@ -50,7 +52,7 @@ int       g_turns     = 0;
 float     g_oldSpeed  = 1.0f;
 
 constexpr float kSpeed = 4.0f;    // page turn speed while jumping
-constexpr int   kRows  = 9;       // recipes listed at once
+constexpr int   kRows  = 14;       // recipes listed at once
 
 void Log(const char* text, uint32_t a = 0, uint32_t b = 0)
 {
@@ -127,26 +129,23 @@ void Draw(C_DocumentItem* book)
     if (first > count - kRows) first = count - kRows;
     if (first < 0) first = 0;
 
-    // The movie splits the text on '|' and translates each part containing '@'.
-    // Plain words would be shown with a stray '@', so send only keys and tags.
-    std::string text;
+    // The patched AlchemyBook.gfx reads this: keys split by ';', and in the
+    // title slot "row of the cursor,recipe id for the picture".
+    std::string keys;
     for (int i = first; i < count && i < first + kRows; ++i) {
+        if (!keys.empty()) keys += ";";
         const std::string& key = g_list[i].name;
-        if (i == g_cursor) text += "<font color='#a00000'>";
-        text += "|" + ((!key.empty() && key[0] == '@') ? key : "@" + key) + "|";
-        if (i == g_cursor) text += "</font>";
-        text += "<br/>";
+        keys += (!key.empty() && key[0] == '@') ? key.substr(1) : key;
     }
-
-    // The title is translated too: show the selected recipe there.
-    const CryStringT<char> none("");
-    const CryStringT<char> title(g_list[g_cursor].name.c_str());
-    const CryStringT<char> body(text.c_str());
+    const std::string info = std::to_string(g_cursor - first) + ","
+                           + std::to_string(g_list[g_cursor].id);
+    const CryStringT<char> id("rj_contents");
+    const CryStringT<char> title(info.c_str());
+    const CryStringT<char> body(keys.c_str());
     const std::vector<const I_AlchemyRecipeStep*> noSteps;
-    // The flag picks one of two page buffers, not a side of the spread. Which one
-    // is visible varies, so draw into both.
-    book->m_uiBook->SetRecipe(none, title, body, noSteps, false, 1.0f);
-    book->m_uiBook->SetRecipe(none, title, body, noSteps, true, 1.0f);
+    // The flag picks one of two page buffers. Draw into both.
+    book->m_uiBook->SetRecipe(id, title, body, noSteps, false, 1.0f);
+    book->m_uiBook->SetRecipe(id, title, body, noSteps, true, 1.0f);
 }
 
 void Open(C_DocumentItem* book)
@@ -161,6 +160,7 @@ void Open(C_DocumentItem* book)
             g_cursor = i;
     g_showing = true;
     g_drawnAt = 0;
+    g_redraws = 3;
     Log("glossary opened over page", g_shownOn);
 }
 
@@ -182,11 +182,14 @@ void Seek(C_DocumentItem* book)
     if (g_waiting) {
         if (current != g_before) {
             g_waiting = false;
-            g_bounce = false;
             g_misses = 0;
             g_nextTurn = now + 350;
         } else if (now - g_sentAt > 900) {
             g_waiting = false;
+            if (g_realPage) {                  // shortcut ignored: undo it
+                book->m_currentNumericPageId = g_realPage;
+                g_realPage = 0;
+            }
             if (++g_misses >= 6)
                 StopSeek(book, "gave up: id, turns");
         }
@@ -194,7 +197,7 @@ void Seek(C_DocumentItem* book)
     }
     if (now < g_nextTurn)
         return;
-    if (current == g_target && !g_bounce) {
+    if (current == g_target && !g_shortcut) {
         StopSeek(book, "arrived: id, turns");
         return;
     }
@@ -203,8 +206,27 @@ void Seek(C_DocumentItem* book)
         return;
     }
     // Pages are in id order, so head straight for the target.
-    const bool forward = g_bounce ? g_target == g_list.front().id : g_target > current;
-    g_before = current;
+    bool forward = g_target > current;
+    g_realPage = 0;
+    uint32_t from = current;
+    if (g_shortcut && current == g_target) {
+        // Already underneath the contents: turn away, then come back.
+        g_shortcut = false;
+        forward = current != g_list.back().id;
+    } else if (g_shortcut) {
+        // Pretend to be on the page next to the target, then turn once.
+        g_shortcut = false;
+        size_t i = 0;
+        while (i + 1 < g_list.size() && g_list[i].id != g_target)
+            ++i;
+        forward = i > 0 && current != g_list.back().id;
+        if (!forward && i + 1 >= g_list.size())
+            forward = true;
+        from = g_list[forward ? i - 1 : i + 1].id;
+        g_realPage = current;
+        book->m_currentNumericPageId = from;
+    }
+    g_before = from;
     g_sentAt = now;
     g_waiting = true;
     TurnPage(forward);
@@ -260,7 +282,7 @@ void Update()
     if (choose) {
         g_showing = false;
         g_target = g_list[g_cursor].id;
-        g_bounce = g_target == book->m_currentNumericPageId;
+        g_shortcut = g_list.size() > 1;
         g_waiting = false;
         g_misses = g_turns = 0;
         g_nextTurn = 0;
@@ -270,7 +292,8 @@ void Update()
         return;
     }
     // The game redraws the page after opening, so keep putting ours back.
-    if (now - g_drawnAt > 150) {
+    if (!g_drawnAt || (g_redraws > 0 && now - g_drawnAt > 500)) {
+        if (g_drawnAt) --g_redraws;
         g_drawnAt = now;
         Draw(book);
     }
