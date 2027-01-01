@@ -3,6 +3,9 @@
 // Nothing is saved: reloading a save restores every tree.
 #include <array>
 #include <cstring>
+#include <deque>
+#include <unordered_set>
+#include <utility>
 #include <cstdint>
 #include <vector>
 #include <MinHook.h>
@@ -13,6 +16,7 @@
 #include "Offsets/vtables/ILog.h"
 #include "Offsets/vtables/ISystem.h"
 #include "crysystem/CCamera.h"
+#include "crysystem/CCryAction.h"
 #include "crysystem/SSystemGlobalEnvironment.h"
 
 namespace {
@@ -44,7 +48,8 @@ uintptr_t Peek(uintptr_t at)
 void Remember(void* self)
 {
     auto* env = SSystemGlobalEnvironment::GetInstance();
-    if (!env || !env->pSystem)
+    if (!env || !env->pSystem
+        || Peek(reinterpret_cast<uintptr_t>(self)) != REL::ID(1068031).address())
         return;
     const Matrix34& cam = env->pSystem->GetViewCamera().m_Matrix;
     const float* p = reinterpret_cast<const float*>(static_cast<char*>(self) + 0x4C);
@@ -97,12 +102,50 @@ void SetGone(char* node, bool gone)
     reinterpret_cast<void (*)(void*, bool)>(table[68])(node, gone);
 }
 
+// The hooks may never fire, so also search for the world query: follow pointers
+// outward from the player until an object with the CWorldQuery vtable turns up.
+void* SearchFromPlayer()
+{
+    auto* env = SSystemGlobalEnvironment::GetInstance();
+    auto* fw = CCryAction::GetInstance();
+    const uintptr_t actor = fw ? reinterpret_cast<uintptr_t>(fw->GetClientActor()) : 0;
+    if (!env || !actor) {
+        Log("[TreeTest] no player yet");
+        return nullptr;
+    }
+    const uintptr_t table = REL::ID(1068031).address();
+    const uintptr_t physics = reinterpret_cast<uintptr_t>(env->pPhysicalWorld);
+    std::deque<std::pair<uintptr_t, int>> todo{ { actor, 0 } };
+    std::unordered_set<uintptr_t> seen{ actor };
+    while (!todo.empty()) {
+        const auto [at, depth] = todo.front();
+        todo.pop_front();
+        const uintptr_t size = depth == 0 ? 0x1200 : 0x300;
+        for (uintptr_t off = 0; off < size; off += 8) {
+            const uintptr_t q = Peek(at + off);
+            if (q < 0x10000 || q > 0x7FFFFFFFFFFF || (q & 7) || !seen.insert(q).second)
+                continue;
+            if (Peek(q) == table && Peek(q + 0x70) == physics) {
+                Log("[TreeTest] world query found at depth %d", depth + 1);
+                return reinterpret_cast<void*>(q);
+            }
+            if (depth < 3 && seen.size() < 60000)
+                todo.push_back({ q, depth + 1 });
+        }
+    }
+    Log("[TreeTest] world query not found, searched %d pointers", int(seen.size()));
+    return nullptr;
+}
+
 void RemoveLookedAt()
 {
-    if (!g_query) {
-        Log("[TreeTest] no world query seen yet");
+    // Check the saved pointer is still a world query (loading a save replaces it).
+    if (g_query && Peek(reinterpret_cast<uintptr_t>(g_query)) != REL::ID(1068031).address())
+        g_query = nullptr;
+    if (!g_query)
+        g_query = SearchFromPlayer();
+    if (!g_query)
         return;
-    }
     void** table = *reinterpret_cast<void***>(g_query);
     // Slot 34 = GetLookAtPoint(maxDistance, ignoreGlass), returns a ray_hit.
     auto look = reinterpret_cast<const char* (*)(void*, float, bool)>(table[34]);
@@ -171,5 +214,5 @@ KCSE_PLUGIN_LOAD(kcse)
     const bool b = Hook(query[33], reinterpret_cast<void*>(&OnLookId), reinterpret_cast<void**>(&g_origLookId));
     Log("[TreeTest] hooks %d %d", int(a), int(b));
     KCSE::GetTaskInterface()->AddTask(&Tick);
-    return a || b;
+    return true;
 }
