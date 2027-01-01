@@ -97,3 +97,4 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/${{ matrix.name }}/
           retention-days: 30
+--target RecipeJump RSPartsForge
