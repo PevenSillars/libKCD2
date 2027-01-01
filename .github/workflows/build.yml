@@ -1,5 +1,5 @@
 name: Build
---target RecipeJump RSPartsForge
+
 on:
   push:
   workflow_dispatch:
@@ -40,7 +40,7 @@ jobs:
           -DCMAKE_TOOLCHAIN_FILE=${{ runner.temp }}/vcpkg/scripts/buildsystems/vcpkg.cmake
 
       - name: Build
-        run: cmake --build ${{ env.BUILD_DIR }} --target RecipeJump
+        run: cmake --build ${{ env.BUILD_DIR }} --target RecipeJump RSPartsForge
 
       - name: Collect + layout
         id: collect
