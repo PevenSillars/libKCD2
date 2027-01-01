@@ -1,5 +1,5 @@
 name: Build
-
+--target RecipeJump RSPartsForge
 on:
   push:
   workflow_dispatch:
@@ -97,4 +97,3 @@ jobs:
           name: ${{ matrix.name }}
           path: dist/${{ matrix.name }}/
           retention-days: 30
---target RecipeJump RSPartsForge
