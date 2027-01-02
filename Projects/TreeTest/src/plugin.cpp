@@ -264,10 +264,19 @@ local function solid(e)
     if not ok then System.LogAlways("[TreeTest] could not make a log solid") end
 end
 
+-- A model's size: local box, else world box (entity still unrotated). Values are copied.
 local function bounds(e, dmin, dmax)
-    local ok, a, b = pcall(function() return e:GetLocalBBox() end)
-    if ok and a and b and b.z > a.z then return a, b end
-    return dmin, dmax
+    for _, name in ipairs({ "GetLocalBBox", "GetWorldBBox" }) do
+        local ok, a, b = pcall(function() return e[name](e) end)
+        if ok and a and b then
+            local o = name == "GetWorldBBox" and e:GetWorldPos() or { x = 0, y = 0, z = 0 }
+            local low = { x = a.x - o.x, y = a.y - o.y, z = a.z - o.z }
+            local high = { x = b.x - o.x, y = b.y - o.y, z = b.z - o.z }
+            if high.z - low.z > 0.01 then return low, high, true end
+        end
+    end
+    System.LogAlways("[TreeTest] could not measure a model, using a guess")
+    return dmin, dmax, false
 end
 
 function T.HasAxe()
@@ -412,7 +421,7 @@ end
 
 -- How the log model lies, so it can be laid flat along any heading.
 local function logShape(e)
-    local low, high = bounds(e, { x = -0.5, y = -0.5, z = 0 }, { x = 0.5, y = 0.5, z = 0.5 })
+    local low, high, measured = bounds(e, { x = -0.15, y = -1.65, z = 0 }, { x = 0.15, y = 1.65, z = 0.3 })
     local sx, sy, sz = high.x - low.x, high.y - low.y, high.z - low.z
     local shape = { cx = (low.x + high.x) / 2, cy = (low.y + high.y) / 2, cz = (low.z + high.z) / 2 }
     if sx >= sy and sx >= sz then shape.axis, shape.length, shape.thick = "x", sx, math.max(sy, sz)
@@ -420,6 +429,10 @@ local function logShape(e)
     else shape.axis, shape.length, shape.thick = "z", sz, math.max(sx, sy) end
     shape.scale = math.min(2.5 / shape.length, 0.55 / shape.thick)
     shape.length, shape.thick = shape.length * shape.scale, shape.thick * shape.scale
+    if not T.sized then
+        T.sized = true
+        System.LogAlways(string.format("[TreeTest] log size %.2f x %.2f x %.2f, measured %s", sx, sy, sz, tostring(measured)))
+    end
     return shape
 end
 
@@ -500,77 +513,92 @@ function T.PickUp()
             remove(log.e)
             table.remove(T.loose, i)
             T.logs = T.logs + 1
-            say("Logs carried: " .. T.logs, "picked")
+            say("Logs carried: " .. T.logs, "have_" .. math.min(T.logs, 99))
             return
         end
     end
     say("No log within reach", "noreach")
 end
 
+-- Prefab huts: the game's own sheds. Cost follows the floor area.
+local SHEDS = "objects/manmade/structures/industrial/sheds/"
+local HUTS = {
+    { file = "woodshed", cost = 8 },
+    { file = "shed_d", cost = 14 },
+    { file = "shed_e", cost = 20 },
+}
+T.hut = 1
+
 local function stopBuilding()
     TreeTest_building = 0
     remove(T.ghost)
-    T.ghost = nil
+    T.ghost, T.spot = nil, nil
+end
+
+local function showGhost()
+    remove(T.ghost)
+    local hut = HUTS[T.hut]
+    T.ghost = spawn(SHEDS .. hut.file .. ".cgf", player:GetWorldPos(), 1)
+    local low, high, measured = bounds(T.ghost, { x = -2, y = -2, z = 0 }, { x = 2, y = 2, z = 3 })
+    T.box = { x = (low.x + high.x) / 2, y = (low.y + high.y) / 2, z = low.z,
+        half = math.max(high.x - low.x, high.y - low.y) / 2 }
+    if measured then
+        hut.cost = math.max(4, math.min(40, math.floor((high.x - low.x) * (high.y - low.y) / 2 + 0.5)))
+    end
+    say(string.format("%s: %d logs, you have %d", hut.file, hut.cost, T.logs), "hut" .. T.hut .. "_" .. hut.cost)
 end
 
 function T.Build()
     if TreeTest_building == 1 then stopBuilding() say("Build mode off", "buildoff") return end
-    if T.logs < 1 then say("You have no logs", "nologs") return end
     TreeTest_building = 1
-    say("Build mode on", "buildon")
+    showGhost()
+end
+
+function T.Cycle()
+    if TreeTest_building ~= 1 then return end
+    T.hut = T.hut % #HUTS + 1
+    showGhost()
 end
 
 function T.Turn()
     T.turn = (T.turn + 1) % 8
 end
 
--- Every frame while building: move the preview to where Henry is looking.
+-- Every frame while building: stand the preview where Henry is looking.
 function T.Preview(ox, oy, oz, dx, dy, dz)
-    if TreeTest_building ~= 1 then return end
-    if not T.ghost then
-        T.ghost, T.shape = newLog(ox, oy, oz, 0)
+    if TreeTest_building ~= 1 or not T.ghost then return end
+    local flat = math.sqrt(dx * dx + dy * dy) + 1e-6
+    local far = 20
+    for t = 1, 20, 0.25 do
+        if oz + dz * t <= ground(ox + dx * t, oy + dy * t, oz + dz * t) then far = t * flat break end
     end
-    local heading = math.atan2(dy, dx) + HALF_PI + T.turn * math.pi / 4
-    local spot
-    for t = 1, 6, 0.1 do
-        local x, y, z = ox + dx * t, oy + dy * t, oz + dz * t
-        -- A placed log under the view snaps the new one on top of it.
-        for _, log in ipairs(T.placed) do
-            local vx, vy = math.cos(log.heading), math.sin(log.heading)
-            local along = (x - log.x) * vx + (y - log.y) * vy
-            local across = -(x - log.x) * vy + (y - log.y) * vx
-            if math.abs(along) < T.shape.length / 2 and math.abs(across) < T.shape.thick / 2
-                and math.abs(z - log.z) < T.shape.thick / 2 then
-                local top = log
-                for _, other in ipairs(T.placed) do
-                    if math.abs(other.x - log.x) < 0.1 and math.abs(other.y - log.y) < 0.1
-                        and other.z > top.z then top = other end
-                end
-                spot = { x = log.x, y = log.y, z = top.z + T.shape.thick * 0.95,
-                    heading = log.heading + T.turn * math.pi / 4 }
-            end
-        end
-        if spot then break end
-        local floor = ground(x, y, z)
-        if z <= floor then
-            spot = { x = x, y = y, z = floor + T.shape.thick / 2, heading = heading }
-            break
-        end
-    end
-    T.spot = spot
-    if spot then lay(T.ghost, T.shape, spot.x, spot.y, spot.z, spot.heading) end
+    -- never closer than the hut's own size, so it cannot land on Henry
+    far = math.max(T.box.half + 2, math.min(20, far))
+    local x, y = ox + dx / flat * far, oy + dy / flat * far
+    local heading = math.atan2(dy, dx) + T.turn * math.pi / 4
+    local c, s = math.cos(heading), math.sin(heading)
+    T.spot = { x = x - (T.box.x * c - T.box.y * s), y = y - (T.box.x * s + T.box.y * c),
+        z = ground(x, y, oz) - T.box.z, heading = heading }
+    T.ghost:SetWorldPos(T.spot)
+    T.ghost:SetAngles({ x = 0, y = 0, z = heading })
 end
 
 function T.Place()
-    local spot = T.spot
-    if not spot or T.logs < 1 then return end
-    local e, shape = newLog(spot.x, spot.y, spot.z, spot.heading)
+    local spot, hut = T.spot, HUTS[T.hut]
+    if not spot then return end
+    if T.logs < hut.cost then
+        say("You need " .. (hut.cost - T.logs) .. " more logs", "short_" .. (hut.cost - T.logs))
+        return
+    end
+    T.logs = T.logs - hut.cost
+    local e = T.ghost
+    T.ghost = nil
     solid(e)
-    table.insert(T.placed, { e = e, x = spot.x, y = spot.y, z = spot.z, heading = spot.heading })
-    T.logs = T.logs - 1
-    say("Log placed. " .. T.logs .. " left")
-    if T.logs < 1 then stopBuilding() end
+    table.insert(T.placed, e)
+    stopBuilding()
+    say("Hut built. Logs left: " .. T.logs, "built")
 end
+
 TreeTest_ready = 1   -- last line: only set if the whole script ran
 )lua";
 
@@ -730,7 +758,7 @@ bool Pressed(int key, bool& wasDown)
 
 void Tick()
 {
-    static bool click = false, f9 = false, f10 = false, g = false, bKey = false, n = false;
+    static bool click = false, f9 = false, f10 = false, g = false, bKey = false, n = false, right = false;
     static ULONGLONG frame = 0;
     auto* env = SSystemGlobalEnvironment::GetInstance();
     if (env && env->pSystem) {
@@ -741,18 +769,19 @@ void Tick()
         if (g_shaking && now >= g_shakeEnd)
             EndShake();
         const bool swing = Pressed(VK_LBUTTON, click);
+        const bool cycle = Pressed(VK_RBUTTON, right);
         const bool pick = Pressed('G', g), build = Pressed('B', bKey), turn = Pressed('N', n);
         const bool fell = Pressed(VK_F9, f9), restore = Pressed(VK_F10, f10);
         if (swing)
             Swing();
+        CURSORINFO pointer{ sizeof(CURSORINFO) };
+        if (cycle && Number("TreeTest_building", 0) == 1
+            && !(GetCursorInfo(&pointer) && (pointer.flags & CURSOR_SHOWING)))
+            RunLua("pcall(TreeTest.Cycle)");
         if (pick && Ready())
             RunLua("pcall(TreeTest.PickUp)");
-        if (build && Ready()) {
-            const std::string wood = LogModel();
-            if (!wood.empty())
-                RunFormat("TreeTest.logModel = [[%s]]", wood.c_str());
-            RunLua("pcall(TreeTest.Build)");
-        }
+        if (build && Ready())
+            RunLua("local ok, e = pcall(TreeTest.Build) if not ok then System.LogAlways('[TreeTest] build: ' .. tostring(e)) end");
         if (turn && Ready())
             RunLua("pcall(TreeTest.Turn)");
         if (now - frame > 30) {
