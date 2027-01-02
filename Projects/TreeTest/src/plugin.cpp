@@ -1,10 +1,12 @@
 // TreeTest (GPL-3.0, built on libKCD2).
-// Six left-click swings at a trunk fell the tree: it topples and leaves a stump.
-// F9 fells at once (testing). F10 brings the last one back.
+// With an axe: six swings fell a tree, three more cut the trunk into logs.
+// G picks up a log, B builds, N turns the piece. F9 fells at once, F10 restores.
+// The gameplay is the Lua script below (game.lua); this code finds the trees.
 // Nothing is saved: reloading a save restores every tree.
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -38,6 +40,8 @@ void Log(const char* fmt, A... args)
 
 uintptr_t VegetationTable() { return REL::ID(457501).address(); }   // CVegetation
 
+uintptr_t BrushTable() { return REL::ID(591001).address(); }      // CBrush
+
 struct Found { char* node; float x, y, z; int radius, type; };
 constexpr int kMax = 60000, kTypes = 2048;
 
@@ -45,6 +49,10 @@ constexpr int kMax = 60000, kTypes = 2048;
 std::mutex g_lock;
 std::vector<Found> g_near;
 std::vector<char*> g_examples;                 // one node per plant type
+std::vector<char*> g_brushes;                  // static objects nearby
+constexpr int kMaxBrush = 20000;
+char* g_brushBuffer[kMaxBrush];
+int g_brushCount = 0;
 std::atomic<float> g_px{ 0 }, g_py{ 0 };
 Found g_buffer[kMax];
 char* g_typeNode[kTypes];
@@ -53,7 +61,15 @@ void ScanBlock(const char* from, const char* to, uintptr_t table, float cx, floa
 {
     __try {
         for (const char* p = from; p + 0x88 <= to; p += 8) {
-            if (*reinterpret_cast<const uintptr_t*>(p) != table)
+            const uintptr_t found = *reinterpret_cast<const uintptr_t*>(p);
+            if (found == BrushTable()) {
+                const float* m = reinterpret_cast<const float*>(p + 0x50);
+                const float bx = m[3] - cx, by = m[7] - cy;
+                if (bx * bx + by * by < 80.0f * 80.0f && g_brushCount < kMaxBrush)
+                    g_brushBuffer[g_brushCount++] = const_cast<char*>(p);
+                continue;
+            }
+            if (found != table)
                 continue;
             const int type = *reinterpret_cast<const int*>(p + 0x78);
             if (type >= 0 && type < kTypes)
@@ -74,6 +90,7 @@ void Scan(float cx, float cy)
     const uintptr_t table = VegetationTable();
     int count = 0;
     std::memset(g_typeNode, 0, sizeof(g_typeNode));
+    g_brushCount = 0;
     MEMORY_BASIC_INFORMATION info{};
     const char* at = nullptr;
     while (VirtualQuery(at, &info, sizeof(info)) == sizeof(info)) {
@@ -88,6 +105,7 @@ void Scan(float cx, float cy)
     std::lock_guard<std::mutex> hold(g_lock);
     g_near.assign(g_buffer, g_buffer + count);
     g_examples.clear();
+    g_brushes.assign(g_brushBuffer, g_brushBuffer + g_brushCount);
     for (char* node : g_typeNode)
         if (node)
             g_examples.push_back(node);
@@ -199,46 +217,388 @@ bool Aimed(float reach, Found& out)
     return true;
 }
 
-// Spawns the falling copy and the stump, and runs the fall.
-const char* kFall = R"lua(
-local function spawn(name, model, pos, scale)
-    local e = System.SpawnEntity({ class = "BasicEntity", name = name, position = pos })
-    if not e then error("could not spawn " .. name) end
+const char* kGame = R"lua(
+TreeTest = { ready = 1, axe = 0, logs = 0, building = 0, turn = 0,
+    trunks = {}, placed = {}, count = 0 }
+local T = TreeTest
+local HALF_PI = math.pi / 2
+
+local function say(text)
+    System.LogAlways("[TreeTest] " .. text)
+    pcall(function() Game.SendInfoText(text, true, nil, 2) end)
+end
+
+local function ground(x, y, fallback)
+    local ok, z = pcall(function() return System.GetTerrainElevation({ x = x, y = y, z = fallback }) end)
+    if ok and z and z > 0 then return z end
+    return player:GetWorldPos().z
+end
+
+local function spawn(model, pos, scale)
+    T.count = T.count + 1
+    local e = System.SpawnEntity({ class = "BasicEntity", name = "treetest_" .. T.count, position = pos })
+    if not e then error("could not spawn " .. model) end
     e:LoadObject(0, model)
     e:SetScale(scale)
     return e
 end
-local ok, err = pcall(function()
-    local stump = %s
-    if stump ~= "" then
-        local s = spawn("treetest_stump%d", stump, pos, 1)
-        s:SetAngles({ x = 0, y = 0, z = yaw })
+
+local function remove(e)
+    if e then System.RemoveEntity(e.id) end
+end
+
+local function solid(e)
+    local ok = pcall(function() e:Physicalize(0, PE_STATIC, { mass = -1 }) end)
+    if not ok then System.LogAlways("[TreeTest] could not make a log solid") end
+end
+
+local function bounds(e, dmin, dmax)
+    local ok, a, b = pcall(function() return e:GetLocalBBox() end)
+    if ok and a and b and b.z > a.z then return a, b end
+    return dmin, dmax
+end
+
+function T.HasAxe()
+    T.axe = 0
+    for hand = 0, 1 do
+        local id = player.human:GetItemInHand(hand)
+        local item = id and ItemManager.GetItem(id)
+        if item then
+            local name = tostring(ItemManager.GetItemName(item.class))
+            if string.find(string.lower(name), "axe") then T.axe = 1 end
+        end
     end
-    local tree = spawn("treetest_fall%d", [[%s]], pos, scale)
+end
+
+-- Wood chips: small pieces of the stump model thrown from the cut.
+function T.Chips(pos, towardX, towardY, count)
+    if not T.chipModel or T.chipModel == "" then return end
+    local chips = {}
+    for i = 1, count do
+        local e = spawn(T.chipModel, pos, 0.04 + math.random() * 0.05)
+        chips[i] = { e = e, x = pos.x, y = pos.y, z = pos.z,
+            vx = towardX * (1 + math.random()) + (math.random() - 0.5) * 2,
+            vy = towardY * (1 + math.random()) + (math.random() - 0.5) * 2,
+            vz = 1 + math.random() * 2, spin = math.random() * 6 }
+    end
     local time = 0
     local function step()
         time = time + 0.03
-        local tip = math.min(1, (time / 2.6) ^ 2) * math.rad(88)
-        -- turn by yaw, then tip towards the fall direction
-        local a, b = math.cos(fall), math.sin(fall)
-        local c, d = math.cos(yaw - fall), math.sin(yaw - fall)
-        local ct, st = math.cos(tip), math.sin(tip)
-        local m00 = a * ct * c - b * d
-        local m10 = b * ct * c + a * d
-        local m20 = -st * c
-        local m21 = st * d
-        local m22 = ct
-        tree:SetAngles({ x = math.atan2(m21, m22), y = math.asin(-m20), z = math.atan2(m10, m00) })
-        if time < 6 then
-            Script.SetTimer(30, step)
-        else
-            System.RemoveEntity(tree.id)
+        for _, c in ipairs(chips) do
+            c.vz = c.vz - 9.8 * 0.03
+            c.x, c.y = c.x + c.vx * 0.03, c.y + c.vy * 0.03
+            c.z = math.max(ground(c.x, c.y, c.z), c.z + c.vz * 0.03)
+            c.e:SetWorldPos({ x = c.x, y = c.y, z = c.z })
+            c.e:SetAngles({ x = c.spin * time, y = c.spin * time * 0.7, z = c.spin })
         end
+        if time < 1.6 then Script.SetTimer(30, step)
+        else for _, c in ipairs(chips) do remove(c.e) end end
     end
     step()
-end)
-if not ok then System.LogAlways("[TreeTest] fall failed: " .. tostring(err)) end
+end
+
+-- Turn by yaw, then tip by "tip" towards the direction "fall".
+local function tipped(e, yaw, fall, tip)
+    local a, b = math.cos(fall), math.sin(fall)
+    local c, d = math.cos(yaw - fall), math.sin(yaw - fall)
+    local ct, st = math.cos(tip), math.sin(tip)
+    e:SetAngles({ x = math.atan2(st * d, ct), y = math.asin(st * c),
+        z = math.atan2(b * ct * c + a * d, a * ct * c - b * d) })
+end
+
+function T.Fell(n, x, y, z, yaw, scale, fall, model, stumpModel)
+    local trunk = { n = n, hits = 0 }
+    local stumpHeight = 0
+    if stumpModel ~= "" then
+        trunk.stump = spawn(stumpModel, { x = x, y = y, z = z }, scale * 1.4)
+        trunk.stump:SetAngles({ x = 0, y = 0, z = yaw })
+        local _, high = bounds(trunk.stump, { x = 0, y = 0, z = 0 }, { x = 0, y = 0, z = 0.35 })
+        stumpHeight = math.max(0.15, math.min(0.7, high.z * scale * 1.4))
+        solid(trunk.stump)
+    end
+    local base = { x = x, y = y, z = z + stumpHeight }
+    trunk.tree = spawn(model, base, scale)
+    local _, high = bounds(trunk.tree, { x = 0, y = 0, z = 0 }, { x = 0, y = 0, z = 14 })
+    local height = math.max(4, high.z * scale)
+    local fx, fy = math.cos(fall), math.sin(fall)
+    -- Tip until the trunk meets the ground, uphill or downhill.
+    local rest = math.rad(20)
+    while rest < math.rad(115) do
+        local touching = false
+        for i = 2, 10 do
+            local along = height * 0.75 * i / 10
+            local px, py = x + fx * along * math.sin(rest), y + fy * along * math.sin(rest)
+            if base.z + along * math.cos(rest) <= ground(px, py, z) + 0.25 then touching = true end
+        end
+        if touching then break end
+        rest = rest + math.rad(1)
+    end
+    trunk.x, trunk.y, trunk.z = base.x, base.y, base.z
+    trunk.ex = x + fx * height * 0.6 * math.sin(rest)
+    trunk.ey = y + fy * height * 0.6 * math.sin(rest)
+    trunk.ez = base.z + height * 0.6 * math.cos(rest)
+    local time = 0
+    local function step()
+        if not trunk.tree then return end
+        time = time + 0.03
+        local part = math.min(1, (time / 2.6) ^ 2)
+        tipped(trunk.tree, yaw, fall, part * rest)
+        if part < 1 then
+            Script.SetTimer(30, step)
+        else
+            trunk.down = true
+            T.Chips({ x = trunk.ex, y = trunk.ey, z = ground(trunk.ex, trunk.ey, z) + 0.2 }, 0, 0, 14)
+            say("The tree is down. Chop the trunk to cut logs.")
+        end
+    end
+    T.trunks[n] = trunk
+    step()
+end
+
+function T.Restore(n)
+    local trunk = T.trunks[n]
+    if not trunk then return end
+    remove(trunk.tree)
+    remove(trunk.stump)
+    trunk.tree = nil
+    T.trunks[n] = nil
+end
+
+-- Does the view pass within "reach" of the line from a to b?
+local function looksAt(ox, oy, oz, dx, dy, dz, a, reach, close)
+    for t = 0.3, reach, 0.15 do
+        local px, py, pz = ox + dx * t, oy + dy * t, oz + dz * t
+        local vx, vy, vz = a.ex - a.x, a.ey - a.y, a.ez - a.z
+        local s = ((px - a.x) * vx + (py - a.y) * vy + (pz - a.z) * vz) / (vx * vx + vy * vy + vz * vz + 1e-6)
+        s = math.max(0, math.min(1, s))
+        local qx, qy, qz = px - a.x - vx * s, py - a.y - vy * s, pz - a.z - vz * s
+        if qx * qx + qy * qy + qz * qz < close * close then return { x = px, y = py, z = pz }, s end
+    end
+end
+
+-- How the log model lies, so it can be laid flat along any heading.
+local function logShape(e)
+    local low, high = bounds(e, { x = -0.5, y = -0.5, z = 0 }, { x = 0.5, y = 0.5, z = 0.5 })
+    local sx, sy, sz = high.x - low.x, high.y - low.y, high.z - low.z
+    local shape = { cx = (low.x + high.x) / 2, cy = (low.y + high.y) / 2, cz = (low.z + high.z) / 2 }
+    if sx >= sy and sx >= sz then shape.axis, shape.length, shape.thick = "x", sx, math.max(sy, sz)
+    elseif sy >= sz then shape.axis, shape.length, shape.thick = "y", sy, math.max(sx, sz)
+    else shape.axis, shape.length, shape.thick = "z", sz, math.max(sx, sy) end
+    shape.scale = math.min(2.5 / shape.length, 0.6 / shape.thick)
+    shape.length, shape.thick = shape.length * shape.scale, shape.thick * shape.scale
+    return shape
+end
+
+-- Puts a log's middle at (x, y, z), pointing along "heading".
+local function lay(e, shape, x, y, z, heading)
+    local cx, cy, cz = shape.cx * shape.scale, shape.cy * shape.scale, shape.cz * shape.scale
+    local tip, turn = 0, heading
+    if shape.axis == "y" then turn = heading - HALF_PI
+    elseif shape.axis == "z" then tip = HALF_PI end
+    local rx, rz = cx * math.cos(tip) + cz * math.sin(tip), -cx * math.sin(tip) + cz * math.cos(tip)
+    e:SetAngles({ x = 0, y = tip, z = turn })
+    e:SetWorldPos({ x = x - (rx * math.cos(turn) - cy * math.sin(turn)),
+        y = y - (rx * math.sin(turn) + cy * math.cos(turn)), z = z - rz })
+end
+
+local function newLog(x, y, z, heading)
+    local e = spawn(T.logModel, { x = x, y = y, z = z }, 1)
+    local shape = logShape(e)
+    e:SetScale(shape.scale)
+    lay(e, shape, x, y, z, heading)
+    return e, shape
+end
+
+local function cut(trunk)
+    local heading = math.atan2(trunk.ey - trunk.y, trunk.ex - trunk.x)
+    remove(trunk.tree)
+    trunk.tree = nil
+    T.loose = T.loose or {}
+    for i = 1, 5 do
+        local s = i / 6
+        local x, y = trunk.x + (trunk.ex - trunk.x) * s, trunk.y + (trunk.ey - trunk.y) * s
+        local e, shape = newLog(x, y, ground(x, y, trunk.z) + 0.3, heading)
+        lay(e, shape, x, y, ground(x, y, trunk.z) + shape.thick / 2, heading)
+        table.insert(T.loose, { e = e, x = x, y = y })
+    end
+    say("5 logs. Stand by one and press G to pick it up.")
+end
+
+-- Called on every left click, before the plugin looks for a standing tree.
+function T.Swing(ox, oy, oz, dx, dy, dz)
+    T.HasAxe()
+    T.used = 0
+    if T.building == 1 then T.used = 2 T.Place() return end
+    if T.axe ~= 1 then return end
+    for n, trunk in pairs(T.trunks) do
+        if trunk.down and trunk.tree then
+            local at = looksAt(ox, oy, oz, dx, dy, dz, trunk, 3.5, 0.8)
+            if at then
+                T.used = 1
+                trunk.hits = trunk.hits + 1
+                T.Chips(at, -dx, -dy, 8)
+                say("Cutting the trunk: " .. trunk.hits .. " of 3")
+                if trunk.hits >= 3 then cut(trunk) end
+                return
+            end
+        end
+    end
+end
+
+function T.PickUp()
+    local me = player:GetWorldPos()
+    for i, log in ipairs(T.loose or {}) do
+        if (log.x - me.x) ^ 2 + (log.y - me.y) ^ 2 < 4 then
+            remove(log.e)
+            table.remove(T.loose, i)
+            T.logs = T.logs + 1
+            say("Logs carried: " .. T.logs .. ". Press B to build.")
+            return
+        end
+    end
+    say("No log within reach")
+end
+
+local function stopBuilding()
+    T.building = 0
+    remove(T.ghost)
+    T.ghost = nil
+end
+
+function T.Build()
+    if T.building == 1 then stopBuilding() say("Build mode off") return end
+    if T.logs < 1 then say("You have no logs") return end
+    T.building = 1
+    say("Build mode: click to place, N to turn, B to stop")
+end
+
+function T.Turn()
+    T.turn = (T.turn + 1) % 8
+end
+
+-- Every frame while building: move the preview to where Henry is looking.
+function T.Preview(ox, oy, oz, dx, dy, dz)
+    if T.building ~= 1 then return end
+    if not T.ghost then
+        T.ghost, T.shape = newLog(ox, oy, oz, 0)
+    end
+    local heading = math.atan2(dy, dx) + HALF_PI + T.turn * math.pi / 4
+    local spot
+    for t = 1, 6, 0.1 do
+        local x, y, z = ox + dx * t, oy + dy * t, oz + dz * t
+        -- A placed log under the view snaps the new one on top of it.
+        for _, log in ipairs(T.placed) do
+            local vx, vy = math.cos(log.heading), math.sin(log.heading)
+            local along = (x - log.x) * vx + (y - log.y) * vy
+            local across = -(x - log.x) * vy + (y - log.y) * vx
+            if math.abs(along) < T.shape.length / 2 and math.abs(across) < T.shape.thick / 2
+                and math.abs(z - log.z) < T.shape.thick / 2 then
+                local top = log
+                for _, other in ipairs(T.placed) do
+                    if math.abs(other.x - log.x) < 0.1 and math.abs(other.y - log.y) < 0.1
+                        and other.z > top.z then top = other end
+                end
+                spot = { x = log.x, y = log.y, z = top.z + T.shape.thick * 0.95,
+                    heading = log.heading + T.turn * math.pi / 4 }
+            end
+        end
+        if spot then break end
+        local floor = ground(x, y, z)
+        if z <= floor then
+            spot = { x = x, y = y, z = floor + T.shape.thick / 2, heading = heading }
+            break
+        end
+    end
+    T.spot = spot
+    if spot then lay(T.ghost, T.shape, spot.x, spot.y, spot.z, spot.heading) end
+end
+
+function T.Place()
+    local spot = T.spot
+    if not spot or T.logs < 1 then return end
+    local e, shape = newLog(spot.x, spot.y, spot.z, spot.heading)
+    solid(e)
+    table.insert(T.placed, { e = e, x = spot.x, y = spot.y, z = spot.z, heading = spot.heading })
+    T.logs = T.logs - 1
+    say("Log placed. " .. T.logs .. " left")
+    if T.logs < 1 then stopBuilding() end
+end
 )lua";
+
+// A number from the game's Lua state, or fallback if it is not there.
+float Number(const char* name, float fallback)
+{
+    struct Any { int type; int pad; union { float number; const void* ptr; float vec[4]; }; };
+    auto* env = SSystemGlobalEnvironment::GetInstance();
+    if (!env || !env->pScriptSystem)
+        return fallback;
+    Any any{};                                   // type 0 = accept anything
+    if (!env->pScriptSystem->GetGlobalAny(name, reinterpret_cast<ScriptAnyValue&>(any)))
+        return fallback;
+    return any.type == 4 ? any.number : fallback;  // 4 = number
+}
+
+void RunFormat(const char* format, ...)
+{
+    char code[1024];
+    va_list args;
+    va_start(args, format);
+    std::vsnprintf(code, sizeof(code), format, args);
+    va_end(args);
+    RunLua(code);
+}
+
+bool Ready()
+{
+    if (Number("TreeTest.ready", 0) == 1)
+        return true;
+    RunLua(kGame);
+    const bool ok = Number("TreeTest.ready", 0) == 1;
+    static bool said = false;
+    if (!said) {
+        said = true;
+        Log("[TreeTest] game script %s", ok ? "loaded" : "FAILED to load");
+    }
+    return ok;
+}
+
+bool Has(const std::string& text, const char* word) { return text.find(word) != std::string::npos; }
+
+// A log-like model already loaded nearby; the stump stands in if there is none.
+std::string LogModel()
+{
+    static std::string chosen;
+    if (!chosen.empty())
+        return chosen;
+    std::vector<char*> nodes;
+    {
+        std::lock_guard<std::mutex> hold(g_lock);
+        nodes = g_brushes;
+        nodes.insert(nodes.end(), g_examples.begin(), g_examples.end());
+    }
+    std::map<std::string, bool> paths;
+    for (char* node : nodes) {
+        const uintptr_t table = Peek(reinterpret_cast<uintptr_t>(node));
+        if (table != VegetationTable() && table != BrushTable())
+            continue;
+        float yaw, scale;
+        paths[Model(node, yaw, scale)] = true;
+    }
+    static const char* const words[] = { "log", "trunk", "timber", "kmen", "beam" };
+    for (const char* word : words) {
+        for (const auto& entry : paths) {
+            const std::string& path = entry.first;
+            const std::string file = path.substr(path.find_last_of('/') + 1);
+            if (!Has(file, word) || Has(file, "logic") || Has(file, "dialog"))
+                continue;
+            Log("[TreeTest] log candidate: %s", path.c_str());
+            if (chosen.empty())
+                chosen = path;
+        }
+    }
+    Log("[TreeTest] log model: %s", chosen.empty() ? "none found, using the stump" : chosen.c_str());
+    return chosen;
+}
 
 void Fell(const Found& f)
 {
@@ -247,21 +607,48 @@ void Fell(const Found& f)
     float yaw = 0, scale = 1;
     const std::string model = Model(f.node, yaw, scale);
     Log("[TreeTest] felling size %d, scale %.2f, model %s", f.radius, scale, model.c_str());
-    if (model.empty())
+    if (model.empty() || !Ready())
         return;
     const std::string stump = StumpModel();
-    const int number = static_cast<int>(GetTickCount64() % 1000000000);
+    std::string wood = LogModel();
+    if (wood.empty())
+        wood = stump;
+    static int number = 0;
+    ++number;
     SetGone(f.node, true);
     g_felled.push_back({ f.node, number });
-
     const float away = std::atan2(f.y - cam.m13, f.x - cam.m03);   // falls away from Henry
-    char head[256], body[4096];
-    std::snprintf(head, sizeof(head),
-        "local pos = { x = %.3f, y = %.3f, z = %.3f }\nlocal yaw, scale, fall = %.4f, %.4f, %.4f\n",
-        f.x, f.y, f.z, yaw, scale, away);
-    const std::string quoted = "[[" + stump + "]]";
-    std::snprintf(body, sizeof(body), kFall, quoted.c_str(), number, number, model.c_str());
-    RunLua(std::string(head) + body);
+    RunFormat("TreeTest.logModel = [[%s]] TreeTest.chipModel = [[%s]]", wood.c_str(), stump.c_str());
+    RunFormat("local ok, e = pcall(TreeTest.Fell, %d, %.3f, %.3f, %.3f, %.4f, %.4f, %.4f, [[%s]], [[%s]]) "
+           "if not ok then System.LogAlways('[TreeTest] fell failed: ' .. tostring(e)) end",
+           number, f.x, f.y, f.z, yaw, scale, away, model.c_str(), stump.c_str());
+}
+
+// Calls a script function with the camera position and view direction.
+void WithView(const char* function)
+{
+    auto* env = SSystemGlobalEnvironment::GetInstance();
+    const Matrix34& cam = env->pSystem->GetViewCamera().m_Matrix;
+    RunFormat("local ok, e = pcall(TreeTest.%s, %.3f, %.3f, %.3f, %.4f, %.4f, %.4f) "
+           "if not ok then System.LogAlways('[TreeTest] %s: ' .. tostring(e)) end",
+           function, cam.m03, cam.m13, cam.m23, cam.m01, cam.m11, cam.m21, function);
+}
+
+char* g_shaking = nullptr;
+ULONGLONG g_shakeEnd = 0;
+
+void Shake(char* node, float distance)
+{
+    void** table = *reinterpret_cast<void***>(node);
+    const Vec3 move(distance, 0.0f, 0.0f);
+    reinterpret_cast<void (*)(void*, const Vec3&)>(table[20])(node, move);
+}
+
+void EndShake()
+{
+    if (g_shaking && StillVegetation(g_shaking))
+        Shake(g_shaking, -0.05f);
+    g_shaking = nullptr;
 }
 
 void Swing()
@@ -271,27 +658,41 @@ void Swing()
     static ULONGLONG last = 0;
     const ULONGLONG now = GetTickCount64();
     CURSORINFO cursor{ sizeof(CURSORINFO) };
-    if (now - last < 900 || (GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING)))
+    if (now - last < (Number("TreeTest.used", 0) == 2 ? 300u : 900u)
+        || (GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING)) || !Ready())
         return;
+    WithView("Swing");                  // building, and chopping a fallen trunk
+    if (Number("TreeTest.used", 0) != 0) {
+        last = now;
+        return;
+    }
     Found f;
-    if (!Aimed(3.0f, f))
+    if (Number("TreeTest.axe", 0) != 1 || !Aimed(3.0f, f))
         return;
     last = now;
     if (f.node != target) {
         target = f.node;
         hits = 0;
-        // Logged so the next version can require an axe.
-        RunLua(R"lua(for hand = 0, 1 do
-            local id = player.human:GetItemInHand(hand)
-            local item = id and ItemManager.GetItem(id)
-            if item then System.LogAlways("[TreeTest] in hand " .. hand .. ": " ..
-                tostring(ItemManager.GetItemName(item.class))) end
-        end)lua");
+        const std::string stump = StumpModel();
+        RunFormat("TreeTest.chipModel = [[%s]]", stump.c_str());
     }
-    Log("[TreeTest] hit %d of 6", ++hits);
+    ++hits;
+    Log("[TreeTest] hit %d of 6", hits);
+    auto* env = SSystemGlobalEnvironment::GetInstance();
+    const Matrix34& cam = env->pSystem->GetViewCamera().m_Matrix;
+    const float dx = f.x - cam.m03, dy = f.y - cam.m13;
+    const float far_ = std::sqrt(dx * dx + dy * dy) + 0.01f;
+    RunFormat("pcall(TreeTest.Chips, { x = %.3f, y = %.3f, z = %.3f }, %.3f, %.3f, 10)",
+           f.x - dx / far_ * 0.3f, f.y - dy / far_ * 0.3f, cam.m23 - 0.7f, -dx / far_, -dy / far_);
+    RunFormat("pcall(Game.SendInfoText, 'Chopping: %d of 6', true, nil, 1)", hits);
+    EndShake();
     if (hits >= 6) {
         Fell(f);
         target = nullptr;
+    } else {
+        Shake(f.node, 0.05f);
+        g_shaking = f.node;
+        g_shakeEnd = now + 90;
     }
 }
 
@@ -305,27 +706,45 @@ bool Pressed(int key, bool& wasDown)
 
 void Tick()
 {
-    static bool click = false, f9 = false, f10 = false;
+    static bool click = false, f9 = false, f10 = false, g = false, bKey = false, n = false;
+    static ULONGLONG frame = 0;
     auto* env = SSystemGlobalEnvironment::GetInstance();
     if (env && env->pSystem) {
         const Matrix34& cam = env->pSystem->GetViewCamera().m_Matrix;
         g_px = cam.m03;
         g_py = cam.m13;
-        if (Pressed(VK_LBUTTON, click))
+        const ULONGLONG now = GetTickCount64();
+        if (g_shaking && now >= g_shakeEnd)
+            EndShake();
+        const bool swing = Pressed(VK_LBUTTON, click);
+        const bool pick = Pressed('G', g), build = Pressed('B', bKey), turn = Pressed('N', n);
+        const bool fell = Pressed(VK_F9, f9), restore = Pressed(VK_F10, f10);
+        if (swing)
             Swing();
+        if (pick && Ready())
+            RunLua("pcall(TreeTest.PickUp)");
+        if (build && Ready()) {
+            const std::string wood = LogModel();
+            if (!wood.empty())
+                RunFormat("TreeTest.logModel = [[%s]]", wood.c_str());
+            RunLua("pcall(TreeTest.Build)");
+        }
+        if (turn && Ready())
+            RunLua("pcall(TreeTest.Turn)");
+        if (now - frame > 30) {
+            frame = now;
+            if (Number("TreeTest.building", 0) == 1)
+                WithView("Preview");             // does nothing unless building
+        }
         Found f;
-        if (Pressed(VK_F9, f9) && Aimed(10.0f, f))
+        if (fell && Aimed(10.0f, f))
             Fell(f);
-        if (Pressed(VK_F10, f10) && !g_felled.empty()) {
+        if (restore && !g_felled.empty()) {
             const Felled last = g_felled.back();
             g_felled.pop_back();
             if (StillVegetation(last.node)) {     // a save load may have replaced it
                 SetGone(last.node, false);
-                char code[160];
-                std::snprintf(code, sizeof(code),
-                    "local s = System.GetEntityByName('treetest_stump%d') "
-                    "if s then System.RemoveEntity(s.id) end", last.number);
-                RunLua(code);
+                RunFormat("if TreeTest then pcall(TreeTest.Restore, %d) end", last.number);
                 Log("[TreeTest] restored");
             }
         }
@@ -338,7 +757,7 @@ void Tick()
 KCSE_PLUGIN_INFO("TreeTest", "TreeTest", 1);
 KCSE_PLUGIN_LOAD(kcse)
 {
-    Log("[TreeTest] loaded, version 4 (chopping)");
+    Log("[TreeTest] loaded, version 5 (logs and building)");
     std::thread(ScanLoop).detach();
     KCSE::GetTaskInterface()->AddTask(&Tick);
     return true;
