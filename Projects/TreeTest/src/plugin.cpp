@@ -234,9 +234,10 @@ TreeTest = { logs = 0, turn = 0,
 local T = TreeTest
 local HALF_PI = math.pi / 2
 
-local function say(text)
+-- The HUD only shows text cleanly from a localisation key (see the treetest mod).
+local function say(text, key)
     System.LogAlways("[TreeTest] " .. text)
-    pcall(function() Game.SendInfoText(text, true, nil, 2) end)
+    if key then pcall(function() Game.SendInfoText("@ui_treetest_" .. key, true, nil, 2) end) end
 end
 
 local function ground(x, y, fallback)
@@ -332,6 +333,7 @@ function T.Fell(n, x, y, z, yaw, scale, fall, model, stumpModel)
     local _, high = bounds(trunk.tree, { x = 0, y = 0, z = 0 }, { x = 0, y = 0, z = 14 })
     local height = math.max(4, high.z * scale)
     local fx, fy = math.cos(fall), math.sin(fall)
+    local radius = math.max(0.18, math.min(0.45, 0.3 * scale))
     -- Tip until the trunk meets the ground, uphill or downhill.
     local rest = math.rad(20)
     while rest < math.rad(115) do
@@ -339,27 +341,48 @@ function T.Fell(n, x, y, z, yaw, scale, fall, model, stumpModel)
         for i = 2, 10 do
             local along = height * 0.75 * i / 10
             local px, py = x + fx * along * math.sin(rest), y + fy * along * math.sin(rest)
-            if base.z + along * math.cos(rest) <= ground(px, py, z) + 0.25 then touching = true end
+            if base.z + radius * math.sin(rest) + along * math.cos(rest) <= ground(px, py, z) + radius then touching = true end
         end
         if touching then break end
         rest = rest + math.rad(1)
     end
-    trunk.x, trunk.y, trunk.z = base.x, base.y, base.z
-    trunk.ex = x + fx * height * 0.6 * math.sin(rest)
-    trunk.ey = y + fy * height * 0.6 * math.sin(rest)
-    trunk.ez = base.z + height * 0.6 * math.cos(rest)
-    local time = 0
+    local function foot(angle)   -- the butt turns about the stump's edge
+        local out = radius * (1 - math.cos(angle))
+        return { x = base.x + fx * out, y = base.y + fy * out, z = base.z + radius * math.sin(angle) }
+    end
+    local last = foot(rest)
+    trunk.x, trunk.y, trunk.z = last.x, last.y, last.z
+    trunk.ex = last.x + fx * height * 0.6 * math.sin(rest)
+    trunk.ey = last.y + fy * height * 0.6 * math.sin(rest)
+    trunk.ez = last.z + height * 0.6 * math.cos(rest)
+    local DT = 0.02
+    local angle, speed, time, hit = 0, 0, 0, false
     local function step()
         if not trunk.tree then return end
-        time = time + 0.03
-        local part = math.min(1, (time / 2.6) ^ 2)
-        tipped(trunk.tree, yaw, fall, part * rest)
-        if part < 1 then
-            Script.SetTimer(30, step)
+        time = time + DT
+        local settled = false
+        if time < 0.5 then
+            angle = 0.06 * (time / 0.5) ^ 2            -- the slow first creak
         else
+            speed = speed + 1.5 * 9.8 / height * math.sin(angle) * DT   -- a falling pole
+            angle = angle + speed * DT
+            if angle >= rest and speed > 0 then
+                angle = rest
+                if not hit then
+                    hit = true
+                    T.Chips({ x = trunk.ex, y = trunk.ey, z = ground(trunk.ex, trunk.ey, z) + 0.2 }, 0, 0, 20)
+                end
+                speed = -speed * 0.18                   -- small bounce
+                if speed > -0.08 then settled = true end
+            end
+        end
+        trunk.tree:SetWorldPos(foot(angle))
+        tipped(trunk.tree, yaw, fall, angle)
+        if settled or time > 15 then
             trunk.down = true
-            T.Chips({ x = trunk.ex, y = trunk.ey, z = ground(trunk.ex, trunk.ey, z) + 0.2 }, 0, 0, 14)
-            say("The tree is down. Chop the trunk to cut logs.")
+            say("The tree is down", "down")
+        else
+            Script.SetTimer(20, step)
         end
     end
     T.trunks[n] = trunk
@@ -395,7 +418,7 @@ local function logShape(e)
     if sx >= sy and sx >= sz then shape.axis, shape.length, shape.thick = "x", sx, math.max(sy, sz)
     elseif sy >= sz then shape.axis, shape.length, shape.thick = "y", sy, math.max(sx, sz)
     else shape.axis, shape.length, shape.thick = "z", sz, math.max(sx, sy) end
-    shape.scale = math.min(2.5 / shape.length, 0.6 / shape.thick)
+    shape.scale = math.min(2.5 / shape.length, 0.55 / shape.thick)
     shape.length, shape.thick = shape.length * shape.scale, shape.thick * shape.scale
     return shape
 end
@@ -425,14 +448,26 @@ local function cut(trunk)
     remove(trunk.tree)
     trunk.tree = nil
     T.loose = T.loose or {}
-    for i = 1, 5 do
-        local s = i / 6
-        local x, y = trunk.x + (trunk.ex - trunk.x) * s, trunk.y + (trunk.ey - trunk.y) * s
-        local e, shape = newLog(x, y, ground(x, y, trunk.z) + 0.3, heading)
-        lay(e, shape, x, y, ground(x, y, trunk.z) + shape.thick / 2, heading)
-        table.insert(T.loose, { e = e, x = x, y = y })
+    local fx, fy = math.cos(heading), math.sin(heading)
+    local reach = math.sqrt((trunk.ex - trunk.x) ^ 2 + (trunk.ey - trunk.y) ^ 2) / 0.6
+    local along, made, count = 0.4, 0, 3
+    while made < count do
+        local e, shape = newLog(trunk.x, trunk.y, trunk.z, heading)
+        if made == 0 then
+            count = math.max(3, math.min(5, math.floor(reach * 0.75 / (shape.length + 0.08))))
+        end
+        local middle = along + shape.length / 2
+        local x, y = trunk.x + fx * middle, trunk.y + fy * middle
+        local turn = heading + (math.random() - 0.5) * 0.12
+        local z = ground(x, y, trunk.z) + shape.thick / 2
+        lay(e, shape, x, y, z, turn)
+        solid(e)
+        table.insert(T.loose, { e = e, x = x, y = y, heading = turn, length = shape.length })
+        T.Chips({ x = x, y = y, z = z }, 0, 0, 3)
+        along = along + shape.length + 0.08
+        made = made + 1
     end
-    say("5 logs. Stand by one and press G to pick it up.")
+    say(made .. " logs cut", "cut")
 end
 
 -- Called on every left click, before the plugin looks for a standing tree.
@@ -448,7 +483,7 @@ function T.Swing(ox, oy, oz, dx, dy, dz)
                 TreeTest_used = 1
                 trunk.hits = trunk.hits + 1
                 T.Chips(at, -dx, -dy, 8)
-                say("Cutting the trunk: " .. trunk.hits .. " of 3")
+                say("Cutting the trunk: " .. trunk.hits .. " of 3")  -- log only
                 if trunk.hits >= 3 then cut(trunk) end
                 return
             end
@@ -459,15 +494,17 @@ end
 function T.PickUp()
     local me = player:GetWorldPos()
     for i, log in ipairs(T.loose or {}) do
-        if (log.x - me.x) ^ 2 + (log.y - me.y) ^ 2 < 4 then
+        local vx, vy = math.cos(log.heading), math.sin(log.heading)
+        local t = math.max(-log.length / 2, math.min(log.length / 2, (me.x - log.x) * vx + (me.y - log.y) * vy))
+        if (log.x + vx * t - me.x) ^ 2 + (log.y + vy * t - me.y) ^ 2 < 4 then
             remove(log.e)
             table.remove(T.loose, i)
             T.logs = T.logs + 1
-            say("Logs carried: " .. T.logs .. ". Press B to build.")
+            say("Logs carried: " .. T.logs, "picked")
             return
         end
     end
-    say("No log within reach")
+    say("No log within reach", "noreach")
 end
 
 local function stopBuilding()
@@ -477,10 +514,10 @@ local function stopBuilding()
 end
 
 function T.Build()
-    if TreeTest_building == 1 then stopBuilding() say("Build mode off") return end
-    if T.logs < 1 then say("You have no logs") return end
+    if TreeTest_building == 1 then stopBuilding() say("Build mode off", "buildoff") return end
+    if T.logs < 1 then say("You have no logs", "nologs") return end
     TreeTest_building = 1
-    say("Build mode: click to place, N to turn, B to stop")
+    say("Build mode on", "buildon")
 end
 
 function T.Turn()
@@ -582,40 +619,10 @@ bool Ready()
 
 bool Has(const std::string& text, const char* word) { return text.find(word) != std::string::npos; }
 
-// A log-like model already loaded nearby; the stump stands in if there is none.
+// A single log from the game's own files.
 std::string LogModel()
 {
-    static std::string chosen;
-    if (!chosen.empty())
-        return chosen;
-    std::vector<char*> nodes;
-    {
-        std::lock_guard<std::mutex> hold(g_lock);
-        nodes = g_brushes;
-        nodes.insert(nodes.end(), g_examples.begin(), g_examples.end());
-    }
-    std::map<std::string, bool> paths;
-    for (char* node : nodes) {
-        const uintptr_t table = Peek(reinterpret_cast<uintptr_t>(node));
-        if (table != VegetationTable() && table != BrushTable())
-            continue;
-        float yaw, scale;
-        paths[Model(node, yaw, scale)] = true;
-    }
-    static const char* const words[] = { "log", "trunk", "timber", "kmen", "beam" };
-    for (const char* word : words) {
-        for (const auto& entry : paths) {
-            const std::string& path = entry.first;
-            const std::string file = path.substr(path.find_last_of('/') + 1);
-            if (!Has(file, word) || Has(file, "logic") || Has(file, "dialog"))
-                continue;
-            Log("[TreeTest] log candidate: %s", path.c_str());
-            if (chosen.empty())
-                chosen = path;
-        }
-    }
-    Log("[TreeTest] log model: %s", chosen.empty() ? "none found, using the stump" : chosen.c_str());
-    return chosen;
+    return "objects/natural/vegetation/trees/fallen_trees/tree_log_b.cgf";
 }
 
 void Fell(const Found& f)
@@ -702,7 +709,6 @@ void Swing()
     const float far_ = std::sqrt(dx * dx + dy * dy) + 0.01f;
     RunFormat("pcall(TreeTest.Chips, { x = %.3f, y = %.3f, z = %.3f }, %.3f, %.3f, 10)",
            f.x - dx / far_ * 0.3f, f.y - dy / far_ * 0.3f, cam.m23 - 0.7f, -dx / far_, -dy / far_);
-    RunFormat("pcall(Game.SendInfoText, 'Chopping: %d of 6', true, nil, 1)", hits);
     EndShake();
     if (hits >= 6) {
         Fell(f);
