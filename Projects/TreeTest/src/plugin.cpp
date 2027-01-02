@@ -38,6 +38,16 @@ void Log(const char* fmt, A... args)
         env->pLog->LogAlways(fmt, args...);
 }
 
+// Safe pointer read: 0 if the address cannot be read.
+uintptr_t Peek(uintptr_t at)
+{
+    __try {
+        return *reinterpret_cast<const uintptr_t*>(at);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
+}
+
 uintptr_t VegetationTable() { return REL::ID(457501).address(); }   // CVegetation
 
 uintptr_t BrushTable() { return REL::ID(591001).address(); }      // CBrush
