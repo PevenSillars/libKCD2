@@ -154,11 +154,11 @@ bool StillVegetation(const char* node)
     }
 }
 
-void RunLua(const std::string& code)
+bool RunLua(const std::string& code)
 {
     auto* env = SSystemGlobalEnvironment::GetInstance();
-    if (env && env->pScriptSystem)
-        env->pScriptSystem->ExecuteBuffer(code.c_str(), code.size(), "TreeTest", nullptr);
+    return env && env->pScriptSystem
+        && env->pScriptSystem->ExecuteBuffer(code.c_str(), code.size(), "TreeTest", nullptr);
 }
 
 // Model file, turn and size of a plant. Only call on the game thread.
@@ -228,7 +228,8 @@ bool Aimed(float reach, Found& out)
 }
 
 const char* kGame = R"lua(
-TreeTest = { ready = 1, axe = 0, logs = 0, building = 0, turn = 0,
+TreeTest_ready, TreeTest_axe, TreeTest_used, TreeTest_building = 0, 0, 0, 0
+TreeTest = { logs = 0, turn = 0,
     trunks = {}, placed = {}, count = 0 }
 local T = TreeTest
 local HALF_PI = math.pi / 2
@@ -269,13 +270,13 @@ local function bounds(e, dmin, dmax)
 end
 
 function T.HasAxe()
-    T.axe = 0
+    TreeTest_axe = 0
     for hand = 0, 1 do
         local id = player.human:GetItemInHand(hand)
         local item = id and ItemManager.GetItem(id)
         if item then
             local name = tostring(ItemManager.GetItemName(item.class))
-            if string.find(string.lower(name), "axe") then T.axe = 1 end
+            if string.find(string.lower(name), "axe") then TreeTest_axe = 1 end
         end
     end
 end
@@ -437,14 +438,14 @@ end
 -- Called on every left click, before the plugin looks for a standing tree.
 function T.Swing(ox, oy, oz, dx, dy, dz)
     T.HasAxe()
-    T.used = 0
-    if T.building == 1 then T.used = 2 T.Place() return end
-    if T.axe ~= 1 then return end
+    TreeTest_used = 0
+    if TreeTest_building == 1 then TreeTest_used = 2 T.Place() return end
+    if TreeTest_axe ~= 1 then return end
     for n, trunk in pairs(T.trunks) do
         if trunk.down and trunk.tree then
             local at = looksAt(ox, oy, oz, dx, dy, dz, trunk, 3.5, 0.8)
             if at then
-                T.used = 1
+                TreeTest_used = 1
                 trunk.hits = trunk.hits + 1
                 T.Chips(at, -dx, -dy, 8)
                 say("Cutting the trunk: " .. trunk.hits .. " of 3")
@@ -470,15 +471,15 @@ function T.PickUp()
 end
 
 local function stopBuilding()
-    T.building = 0
+    TreeTest_building = 0
     remove(T.ghost)
     T.ghost = nil
 end
 
 function T.Build()
-    if T.building == 1 then stopBuilding() say("Build mode off") return end
+    if TreeTest_building == 1 then stopBuilding() say("Build mode off") return end
     if T.logs < 1 then say("You have no logs") return end
-    T.building = 1
+    TreeTest_building = 1
     say("Build mode: click to place, N to turn, B to stop")
 end
 
@@ -488,7 +489,7 @@ end
 
 -- Every frame while building: move the preview to where Henry is looking.
 function T.Preview(ox, oy, oz, dx, dy, dz)
-    if T.building ~= 1 then return end
+    if TreeTest_building ~= 1 then return end
     if not T.ghost then
         T.ghost, T.shape = newLog(ox, oy, oz, 0)
     end
@@ -533,6 +534,7 @@ function T.Place()
     say("Log placed. " .. T.logs .. " left")
     if T.logs < 1 then stopBuilding() end
 end
+TreeTest_ready = 1   -- last line: only set if the whole script ran
 )lua";
 
 // A number from the game's Lua state, or fallback if it is not there.
@@ -560,14 +562,20 @@ void RunFormat(const char* format, ...)
 
 bool Ready()
 {
-    if (Number("TreeTest.ready", 0) == 1)
+    if (Number("TreeTest_ready", 0) == 1)
         return true;
-    RunLua(kGame);
-    const bool ok = Number("TreeTest.ready", 0) == 1;
-    static bool said = false;
-    if (!said) {
-        said = true;
-        Log("[TreeTest] game script %s", ok ? "loaded" : "FAILED to load");
+    static int attempts = 0;
+    const bool report = attempts < 5;            // don't flood the log
+    if (report) {
+        ++attempts;
+        RunLua("System.LogAlways('[TreeTest] probe: Lua runs')");
+    }
+    const bool ran = RunLua(kGame);
+    const bool ok = Number("TreeTest_ready", 0) == 1;
+    if (report) {
+        Log("[TreeTest] attempt %d: ExecuteBuffer %d, ready read back %d", attempts, int(ran), int(ok));
+        RunLua("System.LogAlways('[TreeTest] probe: table=' .. type(TreeTest) "
+               ".. ' ready=' .. tostring(TreeTest_ready))");
     }
     return ok;
 }
@@ -668,16 +676,16 @@ void Swing()
     static ULONGLONG last = 0;
     const ULONGLONG now = GetTickCount64();
     CURSORINFO cursor{ sizeof(CURSORINFO) };
-    if (now - last < (Number("TreeTest.used", 0) == 2 ? 300u : 900u)
+    if (now - last < (Number("TreeTest_used", 0) == 2 ? 300u : 900u)
         || (GetCursorInfo(&cursor) && (cursor.flags & CURSOR_SHOWING)) || !Ready())
         return;
     WithView("Swing");                  // building, and chopping a fallen trunk
-    if (Number("TreeTest.used", 0) != 0) {
+    if (Number("TreeTest_used", 0) != 0) {
         last = now;
         return;
     }
     Found f;
-    if (Number("TreeTest.axe", 0) != 1 || !Aimed(3.0f, f))
+    if (Number("TreeTest_axe", 0) != 1 || !Aimed(3.0f, f))
         return;
     last = now;
     if (f.node != target) {
@@ -743,7 +751,7 @@ void Tick()
             RunLua("pcall(TreeTest.Turn)");
         if (now - frame > 30) {
             frame = now;
-            if (Number("TreeTest.building", 0) == 1)
+            if (Number("TreeTest_building", 0) == 1)
                 WithView("Preview");             // does nothing unless building
         }
         Found f;
