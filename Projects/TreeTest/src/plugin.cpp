@@ -17,6 +17,8 @@
 #include <vector>
 
 #include "KCSE/KCSEAPI.h"
+#include <mmsystem.h>
+#pragma comment(lib, "winmm.lib")
 #include "REL.h"
 #include "Offsets/Offsets_VTABLE.h"
 #include "Offsets/vtables/ILog.h"
@@ -371,6 +373,7 @@ function T.Fell(n, x, y, z, yaw, scale, fall, model, stumpModel)
         time = time + DT
         local settled = false
         if time < 0.5 then
+            if time <= DT then T.sound(2) end
             angle = 0.06 * (time / 0.5) ^ 2            -- the slow first creak
         else
             speed = speed + 1.5 * 9.8 / height * math.sin(angle) * DT   -- a falling pole
@@ -379,6 +382,7 @@ function T.Fell(n, x, y, z, yaw, scale, fall, model, stumpModel)
                 angle = rest
                 if not hit then
                     hit = true
+                    T.sound(3)
                     T.Chips({ x = trunk.ex, y = trunk.ey, z = ground(trunk.ex, trunk.ey, z) + 0.2 }, 0, 0, 20)
                 end
                 speed = -speed * 0.18                   -- small bounce
@@ -495,6 +499,7 @@ function T.Swing(ox, oy, oz, dx, dy, dz)
             if at then
                 TreeTest_used = 1
                 trunk.hits = trunk.hits + 1
+                T.sound(1)
                 T.Chips(at, -dx, -dy, 8)
                 say("Cutting the trunk: " .. trunk.hits .. " of 3")  -- log only
                 if trunk.hits >= 3 then cut(trunk) end
@@ -513,6 +518,7 @@ function T.PickUp()
             remove(log.e)
             table.remove(T.loose, i)
             T.logs = T.logs + 1
+            T.sound(4)
             say("Logs carried: " .. T.logs, "have_" .. math.min(T.logs, 99))
             return
         end
@@ -520,14 +526,18 @@ function T.PickUp()
     say("No log within reach", "noreach")
 end
 
--- Prefab huts: the game's own sheds. Cost follows the floor area.
-local SHEDS = "objects/manmade/structures/industrial/sheds/"
+-- Prefab houses from the game. Cost follows the floor area.
+local HOUSES = "objects/manmade/structures/living/houses/"
 local HUTS = {
-    { file = "woodshed", cost = 8 },
-    { file = "shed_d", cost = 14 },
-    { file = "shed_e", cost = 20 },
+    { file = "house_1s_2r_a", cost = 18 },
+    { file = "house_1s_2r_b", base = "house_1s_2r_b_base", cost = 22 },
+    { file = "house_1s_4r_d", cost = 30 },
 }
 T.hut = 1
+local function sound(code)   -- the plugin plays it
+    TreeTest_sound, TreeTest_soundCount = code, (TreeTest_soundCount or 0) + 1
+end
+T.sound = sound
 
 local function stopBuilding()
     TreeTest_building = 0
@@ -538,12 +548,14 @@ end
 local function showGhost()
     remove(T.ghost)
     local hut = HUTS[T.hut]
-    T.ghost = spawn(SHEDS .. hut.file .. ".cgf", player:GetWorldPos(), 1)
-    local low, high, measured = bounds(T.ghost, { x = -2, y = -2, z = 0 }, { x = 2, y = 2, z = 3 })
+    T.ghost = spawn(HOUSES .. hut.file .. ".cgf", player:GetWorldPos(), 1)
+    if hut.base then T.ghost:LoadObject(1, HOUSES .. hut.base .. ".cgf") end
+    local low, high, measured = bounds(T.ghost, { x = -4, y = -3, z = 0 }, { x = 4, y = 3, z = 4 })
     T.box = { x = (low.x + high.x) / 2, y = (low.y + high.y) / 2, z = low.z,
+        hx = (high.x - low.x) / 2, hy = (high.y - low.y) / 2,
         half = math.max(high.x - low.x, high.y - low.y) / 2 }
     if measured then
-        hut.cost = math.max(4, math.min(40, math.floor((high.x - low.x) * (high.y - low.y) / 2 + 0.5)))
+        hut.cost = math.max(12, math.min(40, math.floor((high.x - low.x) * (high.y - low.y) / 3 + 0.5)))
     end
     say(string.format("%s: %d logs, you have %d", hut.file, hut.cost, T.logs), "hut" .. T.hut .. "_" .. hut.cost)
 end
@@ -577,8 +589,18 @@ function T.Preview(ox, oy, oz, dx, dy, dz)
     local x, y = ox + dx / flat * far, oy + dy / flat * far
     local heading = math.atan2(dy, dx) + T.turn * math.pi / 4
     local c, s = math.cos(heading), math.sin(heading)
+    local lowest, highest
+    for i = -1, 1 do
+        for j = -1, 1 do
+            local u, v = i * T.box.hx * 0.8, j * T.box.hy * 0.8
+            local g = ground(x + u * c - v * s, y + u * s + v * c, oz)
+            lowest = math.min(lowest or g, g)
+            highest = math.max(highest or g, g)
+        end
+    end
+    -- parts below the origin are foundations and stay buried
     T.spot = { x = x - (T.box.x * c - T.box.y * s), y = y - (T.box.x * s + T.box.y * c),
-        z = ground(x, y, oz) - T.box.z, heading = heading }
+        z = lowest - math.max(0, T.box.z) - 0.05, heading = heading, steep = highest - lowest > 1.2 }
     T.ghost:SetWorldPos(T.spot)
     T.ghost:SetAngles({ x = 0, y = 0, z = heading })
 end
@@ -586,6 +608,7 @@ end
 function T.Place()
     local spot, hut = T.spot, HUTS[T.hut]
     if not spot then return end
+    if spot.steep then say("The ground is too steep here", "steep") return end
     if T.logs < hut.cost then
         say("You need " .. (hut.cost - T.logs) .. " more logs", "short_" .. (hut.cost - T.logs))
         return
@@ -596,6 +619,7 @@ function T.Place()
     solid(e)
     table.insert(T.placed, e)
     stopBuilding()
+    sound(5)
     say("Hut built. Logs left: " .. T.logs, "built")
 end
 
@@ -704,6 +728,66 @@ void EndShake()
     g_shaking = nullptr;
 }
 
+// 1 chop, 2 creak, 3 crash, 4 pick up, 5 hammering. A file named chop.wav,
+// creak.wav etc. in a "TreeTestSounds" folder beside the DLL replaces the built-in one.
+std::vector<char> MakeSound(int kind)
+{
+    constexpr int rate = 22050;
+    const float length[] = { 0, 0.22f, 1.4f, 1.6f, 0.18f, 1.5f };
+    const int count = int(rate * length[kind]);
+    std::vector<char> wav(44 + count * 2, 0);
+    auto put = [&](int at, uint32_t value, int bytes) { std::memcpy(&wav[at], &value, bytes); };
+    std::memcpy(&wav[0], "RIFF", 4); put(4, 36 + count * 2, 4); std::memcpy(&wav[8], "WAVEfmt ", 8);
+    put(16, 16, 4); put(20, 1, 2); put(22, 1, 2); put(24, rate, 4); put(28, rate * 2, 4);
+    put(32, 2, 2); put(34, 16, 2); std::memcpy(&wav[36], "data", 4); put(40, count * 2, 4);
+    uint32_t seed = 12345;
+    float low = 0;
+    for (int i = 0; i < count; ++i) {
+        const float t = float(i) / rate;
+        seed = seed * 1103515245u + 12345u;
+        const float noise = float((seed >> 16) & 0x7fff) / 16384.0f - 1.0f;
+        low += (noise - low) * 0.12f;
+        auto knock = [&](float at, float pitch) {
+            const float u = t - at;
+            return u < 0 ? 0.0f : std::exp(-u * 28) * std::sin(6.2832f * pitch * u) * 0.7f
+                                + std::exp(-u * 60) * noise * 0.5f;
+        };
+        float v = 0;
+        if (kind == 1) v = knock(0, 140);
+        if (kind == 2) v = low * 1.6f * std::pow(std::fabs(std::sin(6.2832f * (7 + 9 * t) * t)), 6.0f) * (t / 1.4f);
+        if (kind == 3) v = low * 2.2f * std::exp(-t * 2.5f) + knock(0, 60) + knock(0.18f, 90) * 0.5f;
+        if (kind == 4) v = knock(0, 220) * 0.6f;
+        if (kind == 5) v = knock(0, 180) + knock(0.35f, 165) + knock(0.7f, 190) + knock(1.05f, 170);
+        const short sample = short((v > 1 ? 1 : v < -1 ? -1 : v) * 22000);
+        std::memcpy(&wav[44 + i * 2], &sample, 2);
+    }
+    return wav;
+}
+
+void Play(int kind)
+{
+    if (kind < 1 || kind > 5)
+        return;
+    static const char* const names[] = { "", "chop", "creak", "crash", "pickup", "build" };
+    HMODULE self = nullptr;
+    char path[MAX_PATH]{};
+    GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCSTR>(&Play), &self);
+    GetModuleFileNameA(self, path, MAX_PATH);
+    std::string file(path);
+    file = file.substr(0, file.find_last_of('\\') + 1) + "TreeTestSounds\\" + names[kind] + ".wav";
+    if (GetFileAttributesA(file.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        PlaySoundA(file.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+        return;
+    }
+    static std::vector<char> built[6];          // must outlive asynchronous playback
+    if (built[kind].empty())
+        built[kind] = MakeSound(kind);
+    PlaySoundA(built[kind].data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+}
+
+ULONGLONG g_chopAt = 0;                          // when the axe lands
+
 void Swing()
 {
     static char* target = nullptr;
@@ -730,6 +814,7 @@ void Swing()
         RunFormat("TreeTest.chipModel = [[%s]]", stump.c_str());
     }
     ++hits;
+    g_chopAt = now + 300;
     Log("[TreeTest] hit %d of 6", hits);
     auto* env = SSystemGlobalEnvironment::GetInstance();
     const Matrix34& cam = env->pSystem->GetViewCamera().m_Matrix;
@@ -774,6 +859,16 @@ void Tick()
         const bool fell = Pressed(VK_F9, f9), restore = Pressed(VK_F10, f10);
         if (swing)
             Swing();
+        if (g_chopAt && now >= g_chopAt) {
+            g_chopAt = 0;
+            Play(1);
+        }
+        static float played = 0;
+        const float wanted = Number("TreeTest_soundCount", 0);
+        if (wanted != played) {
+            played = wanted;
+            Play(int(Number("TreeTest_sound", 0)));
+        }
         CURSORINFO pointer{ sizeof(CURSORINFO) };
         if (cycle && Number("TreeTest_building", 0) == 1
             && !(GetCursorInfo(&pointer) && (pointer.flags & CURSOR_SHOWING)))
